@@ -1064,7 +1064,7 @@ async fn prune_row_groups_by_predicate(
     enable_bloom_filter: bool,
 ) -> Result<Option<Vec<usize>>> {
     let mut leaf_paths = HashSet::<String>::new();
-    collect_get_field_typed_leaf_paths(predicate, &mut leaf_paths);
+    collect_get_field_typed_leaf_paths(logical_file_schema.as_ref(), predicate, &mut leaf_paths);
     if leaf_paths.is_empty() {
         return Ok(None);
     }
@@ -1107,7 +1107,11 @@ async fn prune_row_groups_by_predicate(
     }
 
     let pruning_schema = Arc::new(Schema::new(fields));
-    let rewritten = rewrite_get_field_typed_to_leaf_columns(Arc::clone(predicate), &columns)?;
+    let rewritten = rewrite_get_field_typed_to_leaf_columns(
+        logical_file_schema.as_ref(),
+        Arc::clone(predicate),
+        &columns,
+    )?;
 
     let predicate_creation_errors = Count::new();
     let Some(pruning_predicate) =
@@ -1170,6 +1174,7 @@ async fn prune_row_groups_by_predicate(
 }
 
 fn collect_get_field_typed_leaf_paths(
+    logical_file_schema: &Schema,
     expr: &Arc<dyn datafusion::physical_expr::PhysicalExpr>,
     out: &mut HashSet<String>,
 ) {
@@ -1178,12 +1183,13 @@ fn collect_get_field_typed_leaf_paths(
         && fun.args().len() == 3
         && let Some((root, path)) = jsonfusion_root_and_path(expr)
         && !path.trim().is_empty()
+        && let Some(normalized) = normalize_jsonfusion_leaf_path(logical_file_schema, &root, &path)
     {
-        out.insert(format!("{root}.{path}"));
+        out.insert(normalized);
     }
 
     for child in expr.children() {
-        collect_get_field_typed_leaf_paths(child, out);
+        collect_get_field_typed_leaf_paths(logical_file_schema, child, out);
     }
 }
 
@@ -1219,6 +1225,7 @@ fn extract_literal_string(
 }
 
 fn rewrite_get_field_typed_to_leaf_columns(
+    logical_file_schema: &Schema,
     expr: Arc<dyn datafusion::physical_expr::PhysicalExpr>,
     columns: &HashMap<String, LeafColumnInfo>,
 ) -> Result<Arc<dyn datafusion::physical_expr::PhysicalExpr>> {
@@ -1227,11 +1234,10 @@ fn rewrite_get_field_typed_to_leaf_columns(
         && fun.args().len() == 3
         && let Some((root, path)) = jsonfusion_root_and_path(&expr)
         && !path.trim().is_empty()
+        && let Some(leaf) = normalize_jsonfusion_leaf_path(logical_file_schema, &root, &path)
+        && let Some(info) = columns.get(&leaf)
     {
-        let leaf = format!("{root}.{path}");
-        if let Some(info) = columns.get(&leaf) {
-            return Ok(Arc::new(Column::new(&leaf, info.prune_idx)));
-        }
+        return Ok(Arc::new(Column::new(&leaf, info.prune_idx)));
     }
 
     let children = expr.children();
@@ -1243,7 +1249,11 @@ fn rewrite_get_field_typed_to_leaf_columns(
     let rewritten_children = children
         .into_iter()
         .map(|child| {
-            let rewritten = rewrite_get_field_typed_to_leaf_columns(Arc::clone(child), columns)?;
+            let rewritten = rewrite_get_field_typed_to_leaf_columns(
+                logical_file_schema,
+                Arc::clone(child),
+                columns,
+            )?;
             changed |= !Arc::ptr_eq(child, &rewritten);
             Ok(rewritten)
         })
@@ -1254,6 +1264,34 @@ fn rewrite_get_field_typed_to_leaf_columns(
     }
 
     expr.with_new_children(rewritten_children)
+}
+
+fn normalize_jsonfusion_leaf_path(schema: &Schema, root: &str, path: &str) -> Option<String> {
+    let data_type = schema.field_with_name(root).ok()?.data_type().clone();
+    let segments: Vec<&str> = path.split('.').collect();
+    let resolved = resolve_segments_against_schema(&data_type, &segments)?;
+    Some(format!("{root}.{}", resolved.join(".")))
+}
+
+fn resolve_segments_against_schema(data_type: &DataType, segments: &[&str]) -> Option<Vec<String>> {
+    if segments.is_empty() {
+        return Some(Vec::new());
+    }
+
+    let DataType::Struct(fields) = data_type else {
+        return None;
+    };
+
+    let segment = segments[0];
+    if let Some(child) = fields.iter().find(|field| field.name() == segment) {
+        let mut rest = resolve_segments_against_schema(child.data_type(), &segments[1..])?;
+        let mut out = Vec::with_capacity(1 + rest.len());
+        out.push(segment.to_string());
+        out.append(&mut rest);
+        return Some(out);
+    }
+
+    None
 }
 
 fn split_root_and_path(leaf: &str) -> Option<(&str, &str)> {

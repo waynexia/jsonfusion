@@ -7,7 +7,7 @@ use arrow::array::{
 };
 use arrow::buffer::NullBuffer;
 use arrow::compute::CastOptions;
-use arrow::datatypes::{DataType, Field, FieldRef};
+use arrow::datatypes::{DataType, Field, FieldRef, TimeUnit};
 use datafusion::functions::core;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::{Result, ScalarValue, internal_err};
@@ -411,26 +411,42 @@ struct StructPath {
 }
 
 fn resolve_struct_path(array: &ArrayRef, segments: &[&str]) -> Option<StructPath> {
-    let mut current = Arc::clone(array);
-    let mut parents = Vec::with_capacity(segments.len());
+    resolve_struct_path_inner(
+        Arc::clone(array),
+        segments,
+        Vec::with_capacity(segments.len()),
+    )
+}
 
-    for segment in segments {
-        if try_variant_array(&current).is_some() {
-            return None;
-        }
-        let struct_array = current.as_any().downcast_ref::<StructArray>()?;
-        let DataType::Struct(fields) = current.data_type() else {
-            return None;
-        };
-        let index = fields.iter().position(|field| field.name() == *segment)?;
-        parents.push(Arc::clone(&current));
-        current = struct_array.column(index).clone();
+fn resolve_struct_path_inner(
+    current: ArrayRef,
+    segments: &[&str],
+    mut parents: Vec<ArrayRef>,
+) -> Option<StructPath> {
+    if segments.is_empty() {
+        return Some(StructPath {
+            parents,
+            leaf: current,
+        });
     }
 
-    Some(StructPath {
-        parents,
-        leaf: current,
-    })
+    if try_variant_array(&current).is_some() {
+        return None;
+    }
+
+    let struct_array = current.as_any().downcast_ref::<StructArray>()?;
+    let DataType::Struct(fields) = current.data_type() else {
+        return None;
+    };
+
+    let segment = segments[0];
+    if let Some(index) = fields.iter().position(|field| field.name() == segment) {
+        parents.push(Arc::clone(&current));
+        let next = struct_array.column(index).clone();
+        return resolve_struct_path_inner(next, &segments[1..], parents);
+    }
+
+    None
 }
 
 fn struct_path_is_null(parents: &[ArrayRef], index: usize) -> bool {
@@ -957,6 +973,15 @@ pub(crate) fn scalar_from_json_value(
         DataType::LargeBinary => value
             .as_str()
             .map(|val| ScalarValue::LargeBinary(Some(val.as_bytes().to_vec()))),
+        DataType::Timestamp(unit, tz_opt) => value
+            .as_i64()
+            .map(|val| scalar_from_timestamp_i64(val, unit, tz_opt))
+            .or_else(|| {
+                value
+                    .as_u64()
+                    .and_then(|val| i64::try_from(val).ok())
+                    .map(|val| scalar_from_timestamp_i64(val, unit, tz_opt))
+            }),
         _ => None,
     }
 }
@@ -1033,11 +1058,24 @@ fn scalar_from_f64(value: f64, target_type: &DataType) -> Option<ScalarValue> {
     }
 }
 
+fn scalar_from_timestamp_i64(
+    value: i64,
+    unit: &TimeUnit,
+    tz_opt: &Option<Arc<str>>,
+) -> ScalarValue {
+    match unit {
+        TimeUnit::Second => ScalarValue::TimestampSecond(Some(value), tz_opt.clone()),
+        TimeUnit::Millisecond => ScalarValue::TimestampMillisecond(Some(value), tz_opt.clone()),
+        TimeUnit::Microsecond => ScalarValue::TimestampMicrosecond(Some(value), tz_opt.clone()),
+        TimeUnit::Nanosecond => ScalarValue::TimestampNanosecond(Some(value), tz_opt.clone()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use arrow::array::{ArrayRef, Int64Array, StringArray, StructArray};
+    use arrow::array::{ArrayRef, Int64Array, StringArray, StructArray, TimestampMicrosecondArray};
     use arrow::buffer::Buffer;
-    use arrow::datatypes::{DataType, Field};
+    use arrow::datatypes::{DataType, Field, TimeUnit};
     use datafusion_common::ScalarValue;
     use datafusion_common::config::ConfigOptions;
     use datafusion_expr::ScalarFunctionArgs;
@@ -1143,6 +1181,27 @@ mod tests {
         let int_array = array.as_any().downcast_ref::<Int64Array>().unwrap();
         assert_eq!(int_array.value(0), 1);
         assert!(int_array.is_null(1));
+        Ok(())
+    }
+
+    #[test]
+    fn test_invocation_extracts_timestamp_microsecond() -> Result<()> {
+        let json_array = Arc::new(StringArray::from(vec![Some(r#"{"a": 1}"#), Some(r#"{}"#)]));
+        let args = build_args(
+            ColumnarValue::Array(json_array),
+            "a",
+            DataType::Timestamp(TimeUnit::Microsecond, None),
+        );
+        let value = GET_FIELD_TYPED.inner().invoke_with_args(args)?;
+        let ColumnarValue::Array(array) = value else {
+            panic!("expected array result");
+        };
+        let ts_array = array
+            .as_any()
+            .downcast_ref::<TimestampMicrosecondArray>()
+            .unwrap();
+        assert_eq!(ts_array.value(0), 1);
+        assert!(ts_array.is_null(1));
         Ok(())
     }
 
@@ -1272,6 +1331,47 @@ mod tests {
         };
         let string_array = array.as_any().downcast_ref::<StringArray>().unwrap();
         assert_eq!(string_array.value(0), "NY");
+        assert!(string_array.is_null(1));
+        Ok(())
+    }
+
+    #[test]
+    fn test_invocation_struct_typed_does_not_split_underscore_paths() -> Result<()> {
+        let collection_array: ArrayRef =
+            Arc::new(StringArray::from(vec![Some("app.bsky.feed.post"), None]));
+        let commit_array: ArrayRef = Arc::new(StructArray::from(vec![(
+            Arc::new(Field::new("collection", DataType::Utf8, true)),
+            collection_array,
+        )]));
+        let data_array: ArrayRef = Arc::new(StructArray::from(vec![(
+            Arc::new(Field::new("commit", commit_array.data_type().clone(), true)),
+            commit_array,
+        )]));
+
+        let args = build_args(
+            ColumnarValue::Array(Arc::clone(&data_array)),
+            "commit.collection",
+            DataType::Utf8,
+        );
+        let value = GET_FIELD_TYPED.inner().invoke_with_args(args)?;
+        let ColumnarValue::Array(array) = value else {
+            panic!("expected array result");
+        };
+        let string_array = array.as_any().downcast_ref::<StringArray>().unwrap();
+        assert_eq!(string_array.value(0), "app.bsky.feed.post");
+        assert!(string_array.is_null(1));
+
+        let args = build_args(
+            ColumnarValue::Array(data_array),
+            "commit_collection",
+            DataType::Utf8,
+        );
+        let value = GET_FIELD_TYPED.inner().invoke_with_args(args)?;
+        let ColumnarValue::Array(array) = value else {
+            panic!("expected array result");
+        };
+        let string_array = array.as_any().downcast_ref::<StringArray>().unwrap();
+        assert!(string_array.is_null(0));
         assert!(string_array.is_null(1));
         Ok(())
     }

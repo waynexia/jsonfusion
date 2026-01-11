@@ -61,6 +61,14 @@ impl PhysicalOptimizerRule for JsonFusionPruneParquetSchemaRule {
             return Ok(plan);
         }
 
+        let requirements = data_source_execs
+            .first()
+            .and_then(file_schema_for_data_source_exec)
+            .map(|file_schema| {
+                normalize_requirements_against_file_schema(&file_schema, &requirements)
+            })
+            .unwrap_or(requirements);
+
         if tracing::enabled!(Level::DEBUG) {
             for (column, req) in &requirements {
                 let mut paths = Vec::new();
@@ -84,6 +92,91 @@ impl PhysicalOptimizerRule for JsonFusionPruneParquetSchemaRule {
         // This rule may prune nested struct fields (schema change), but only when safe.
         false
     }
+}
+
+fn file_schema_for_data_source_exec(plan: &Arc<dyn ExecutionPlan>) -> Option<SchemaRef> {
+    let scan = plan.as_any().downcast_ref::<DataSourceExec>()?;
+    let file_scan = scan
+        .data_source()
+        .as_any()
+        .downcast_ref::<FileScanConfig>()?;
+    Some(Arc::clone(file_scan.file_schema()))
+}
+
+fn normalize_requirements_against_file_schema(
+    file_schema: &SchemaRef,
+    requirements: &HashMap<String, ColumnRequirements>,
+) -> HashMap<String, ColumnRequirements> {
+    let mut normalized = HashMap::with_capacity(requirements.len());
+    for (column, req) in requirements {
+        if req.used_elsewhere || req.full_column {
+            normalized.insert(
+                column.clone(),
+                ColumnRequirements {
+                    used_elsewhere: req.used_elsewhere,
+                    full_column: req.full_column,
+                    root: PathNode::default(),
+                },
+            );
+            continue;
+        }
+
+        let mut paths = Vec::new();
+        collect_paths(&req.root, String::new(), &mut paths);
+
+        let data_type = file_schema
+            .field_with_name(column)
+            .ok()
+            .map(|field| field.data_type());
+
+        let mut root = PathNode::default();
+        for path in paths {
+            let resolved = data_type
+                .and_then(|data_type| resolve_path_against_schema(data_type, &path))
+                .unwrap_or(path);
+            insert_path(&mut root, &resolved);
+        }
+
+        normalized.insert(
+            column.clone(),
+            ColumnRequirements {
+                used_elsewhere: false,
+                full_column: false,
+                root,
+            },
+        );
+    }
+    normalized
+}
+
+fn resolve_path_against_schema(data_type: &DataType, path: &str) -> Option<String> {
+    if path.is_empty() {
+        return Some(String::new());
+    }
+    let segments: Vec<&str> = path.split('.').collect();
+    let resolved = resolve_segments_against_schema(data_type, &segments)?;
+    Some(resolved.join("."))
+}
+
+fn resolve_segments_against_schema(data_type: &DataType, segments: &[&str]) -> Option<Vec<String>> {
+    if segments.is_empty() {
+        return Some(Vec::new());
+    }
+
+    let DataType::Struct(fields) = data_type else {
+        return None;
+    };
+
+    let segment = segments[0];
+    if let Some(child) = fields.iter().find(|field| field.name() == segment) {
+        let mut rest = resolve_segments_against_schema(child.data_type(), &segments[1..])?;
+        let mut out = Vec::with_capacity(1 + rest.len());
+        out.push(segment.to_string());
+        out.append(&mut rest);
+        return Some(out);
+    }
+
+    None
 }
 
 #[derive(Debug, Clone)]

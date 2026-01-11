@@ -327,10 +327,48 @@ fn apply_jsonfusion_type_hints(
 fn apply_hints_to_field(field: &Field, hints: &[(Vec<String>, DataType)]) -> Field {
     let mut updated_type = field.data_type().clone();
     for (path, hint) in hints {
-        updated_type = apply_hint_to_type(&updated_type, path, hint);
+        let resolved_path = resolve_jsonfusion_hint_path_against_schema(&updated_type, path)
+            .unwrap_or_else(|| {
+                // If the path cannot be resolved against the current schema, fall back to the
+                // original hint path. This allows schema-on-read for genuinely new fields.
+                path.clone()
+            });
+        updated_type = apply_hint_to_type(&updated_type, &resolved_path, hint);
     }
     Field::new(field.name(), updated_type, field.is_nullable())
         .with_metadata(field.metadata().clone())
+}
+
+fn resolve_jsonfusion_hint_path_against_schema(
+    data_type: &DataType,
+    path: &[String],
+) -> Option<Vec<String>> {
+    if path.is_empty() {
+        return Some(Vec::new());
+    }
+    let segments = path.iter().map(|s| s.as_str()).collect::<Vec<_>>();
+    resolve_segments_against_schema(data_type, &segments)
+}
+
+fn resolve_segments_against_schema(data_type: &DataType, segments: &[&str]) -> Option<Vec<String>> {
+    if segments.is_empty() {
+        return Some(Vec::new());
+    }
+
+    let DataType::Struct(fields) = data_type else {
+        return None;
+    };
+
+    let segment = segments[0];
+    if let Some(child) = fields.iter().find(|field| field.name() == segment) {
+        let mut rest = resolve_segments_against_schema(child.data_type(), &segments[1..])?;
+        let mut out = Vec::with_capacity(1 + rest.len());
+        out.push(segment.to_string());
+        out.append(&mut rest);
+        return Some(out);
+    }
+
+    None
 }
 
 #[derive(Debug, Default)]

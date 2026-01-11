@@ -1,7 +1,10 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use arrow::datatypes::{DataType, Field};
 use datafusion::optimizer::analyzer::AnalyzerRule;
 use datafusion_common::config::ConfigOptions;
-use datafusion_common::tree_node::{Transformed, TreeNode};
+use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::types::NativeType;
 use datafusion_common::utils::ListCoercion;
 use datafusion_common::{Column, DFSchemaRef, ExprSchema, Result, ScalarValue};
@@ -105,6 +108,7 @@ impl GetFieldTypedTypeInferenceRule {
                         let (args, changed) =
                             add_signature_hints(fun.func.signature(), fun.args, &schema)?;
                         fun.args = args;
+
                         if changed {
                             Ok(Transformed::yes(Expr::ScalarFunction(fun)))
                         } else {
@@ -272,6 +276,7 @@ impl AnalyzerRule for GetFieldTypedTypeInferenceRule {
         let transformed = Self::apply_cast_strategy(transformed.data)?;
         let transformed = Self::apply_signature_strategy(transformed.data)?;
         let transformed = Self::apply_type_coercion_strategy(transformed.data)?;
+        let transformed = Self::apply_hint_propagation_strategy(transformed.data)?;
         Ok(transformed.data)
     }
 }
@@ -318,6 +323,48 @@ impl GetFieldTypedTypeInferenceRule {
                 } else {
                     Transformed::no(expr)
                 };
+                Ok(transformed.update_data(|expr| saved.restore(expr)))
+            })
+        })
+    }
+
+    fn apply_hint_propagation_strategy(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+        let hints = Arc::new(collect_existing_get_field_typed_hints(&plan)?);
+        if hints.is_empty() {
+            return Ok(Transformed::no(plan));
+        }
+
+        plan.transform_up_with_subqueries(|plan| {
+            let name_preserver = NamePreserver::new(&plan);
+            plan.map_expressions(|expr| {
+                let saved = name_preserver.save(&expr);
+                let transformed = expr.transform_up(|expr| match expr {
+                    Expr::ScalarFunction(fun)
+                        if fun.name() == "get_field_typed" && fun.args.len() == 2 =>
+                    {
+                        let Some(column) = column_from_expr(&fun.args[0]) else {
+                            return Ok(Transformed::no(Expr::ScalarFunction(fun)));
+                        };
+                        let Some(path) = path_from_expr(&fun.args[1]) else {
+                            return Ok(Transformed::no(Expr::ScalarFunction(fun)));
+                        };
+                        if path.is_empty() {
+                            return Ok(Transformed::no(Expr::ScalarFunction(fun)));
+                        }
+
+                        let Some(hint_type) = hints.get(&(column, path)).cloned() else {
+                            return Ok(Transformed::no(Expr::ScalarFunction(fun)));
+                        };
+
+                        let (expr, changed) = add_type_hint(Expr::ScalarFunction(fun), &hint_type)?;
+                        if changed {
+                            Ok(Transformed::yes(expr))
+                        } else {
+                            Ok(Transformed::no(expr))
+                        }
+                    }
+                    other => Ok(Transformed::no(other)),
+                })?;
                 Ok(transformed.update_data(|expr| saved.restore(expr)))
             })
         })
@@ -1122,6 +1169,60 @@ fn path_from_expr(expr: &Expr) -> Option<String> {
     }
 }
 
+fn hint_type_from_expr(expr: &Expr) -> Option<DataType> {
+    match expr {
+        Expr::Literal(value, _) => Some(value.data_type()),
+        Expr::Cast(cast) => Some(cast.data_type.clone()),
+        Expr::TryCast(cast) => Some(cast.data_type.clone()),
+        Expr::Alias(alias) => hint_type_from_expr(&alias.expr),
+        _ => None,
+    }
+}
+
+fn collect_existing_get_field_typed_hints(
+    plan: &LogicalPlan,
+) -> Result<HashMap<(Column, String), DataType>> {
+    let mut hints: HashMap<(Column, String), DataType> = HashMap::new();
+    let mut conflicts: HashMap<(Column, String), ()> = HashMap::new();
+
+    let _ = plan.clone().transform_up_with_subqueries(|plan| {
+        plan.apply_expressions(|top_level| {
+            top_level.apply(|expr| {
+                if let Expr::ScalarFunction(fun) = expr
+                    && fun.name() == "get_field_typed"
+                    && fun.args.len() == 3
+                    && let Some(column) = column_from_expr(&fun.args[0])
+                    && let Some(path) = path_from_expr(&fun.args[1])
+                    && !path.is_empty()
+                    && let Some(hint_type) = hint_type_from_expr(&fun.args[2])
+                    && !matches!(hint_type, DataType::Null)
+                {
+                    let key = (column, path);
+                    if conflicts.contains_key(&key) {
+                        return Ok(TreeNodeRecursion::Continue);
+                    }
+
+                    match hints.get(&key) {
+                        None => {
+                            hints.insert(key, hint_type);
+                        }
+                        Some(existing) if existing == &hint_type => {}
+                        Some(_) => {
+                            hints.remove(&key);
+                            conflicts.insert(key, ());
+                        }
+                    }
+                }
+
+                Ok(TreeNodeRecursion::Continue)
+            })
+        })?;
+        Ok(Transformed::no(plan))
+    })?;
+
+    Ok(hints)
+}
+
 fn candidate_types_for_signature(
     signature: &TypeSignature,
     arg_count: usize,
@@ -1904,6 +2005,42 @@ mod tests {
 
         assert_eq!(args.len(), 3);
         assert_eq!(hint_data_type(args), DataType::Int64);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_hint_propagates_to_untyped_get_field_typed() -> datafusion_common::Result<()> {
+        let ctx = ctx_with_table().await?;
+        let df = ctx.table("t").await?;
+
+        let cmp = Expr::BinaryExpr(BinaryExpr::new(
+            Box::new(get_field_typed(col("j"), "a", None)),
+            Operator::Eq,
+            Box::new(Expr::Literal(
+                ScalarValue::Utf8(Some("x".to_string())),
+                None,
+            )),
+        ));
+        let raw = get_field_typed(col("j"), "a", None);
+        let plan = df.select(vec![cmp, raw])?.logical_plan().clone();
+
+        let rule = GetFieldTypedTypeInferenceRule::new();
+        let analyzed = rule.analyze(plan, &ConfigOptions::new())?;
+
+        let LogicalPlan::Projection(p) = &analyzed else {
+            panic!("expected projection, got {analyzed:?}");
+        };
+
+        let Expr::BinaryExpr(binary) = unwrap_alias(&p.expr[0]) else {
+            panic!("expected binary expr, got {:?}", p.expr[0]);
+        };
+
+        let cmp_args = get_field_typed_args(binary.left.as_ref());
+        let raw_args = get_field_typed_args(&p.expr[1]);
+
+        assert_eq!(cmp_args.len(), 3);
+        assert_eq!(raw_args.len(), 3);
+        assert_eq!(hint_data_type(raw_args), hint_data_type(cmp_args));
         Ok(())
     }
 }

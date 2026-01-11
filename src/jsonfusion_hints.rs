@@ -1,8 +1,9 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use arrow::datatypes::{DataType, Field};
+use arrow::datatypes::{DataType, Field, TimeUnit};
 use datafusion_common::{DataFusionError, Result};
-use datafusion_expr::sqlparser::ast::DataType as SqlDataType;
+use datafusion_expr::sqlparser::ast::{DataType as SqlDataType, TimezoneInfo};
 use datafusion_expr::sqlparser::dialect::GenericDialect;
 use datafusion_expr::sqlparser::parser::Parser;
 use datafusion_expr::sqlparser::tokenizer::Token;
@@ -261,11 +262,26 @@ fn sql_type_to_arrow_type(sql_type: &SqlDataType) -> Result<DataType> {
         | SqlDataType::Character(_)
         | SqlDataType::CharacterVarying(_)
         | SqlDataType::CharVarying(_) => Ok(DataType::Utf8),
+        SqlDataType::Timestamp(precision, tz_info) => {
+            let time_unit = match precision {
+                None => TimeUnit::Microsecond,
+                Some(0) => TimeUnit::Second,
+                Some(1..=3) => TimeUnit::Millisecond,
+                Some(4..=6) => TimeUnit::Microsecond,
+                Some(_) => TimeUnit::Nanosecond,
+            };
+
+            let tz: Option<Arc<str>> = match tz_info {
+                TimezoneInfo::None | TimezoneInfo::WithoutTimeZone => None,
+                TimezoneInfo::WithTimeZone | TimezoneInfo::Tz => Some("UTC".into()),
+            };
+
+            Ok(DataType::Timestamp(time_unit, tz))
+        }
+        SqlDataType::TimestampNtz => Ok(DataType::Timestamp(TimeUnit::Microsecond, None)),
         SqlDataType::Date
         | SqlDataType::Date32
         | SqlDataType::Time(_, _)
-        | SqlDataType::Timestamp(_, _)
-        | SqlDataType::TimestampNtz
         | SqlDataType::Numeric(_)
         | SqlDataType::Decimal(_) => Err(DataFusionError::Plan(format!(
             "JSONFusion path type '{sql_type}' is not supported"
@@ -340,5 +356,25 @@ mod tests {
     fn preserves_legacy_jsonfusion_syntax() {
         let hints = parse_jsonfusion_type_modifiers("data", &["data".to_string()]).unwrap();
         assert!(hints.is_empty());
+    }
+
+    #[test]
+    fn parses_timestamp_type_hints() {
+        assert_eq!(
+            sql_type_str_to_arrow_type("TIMESTAMP(6)").unwrap(),
+            DataType::Timestamp(TimeUnit::Microsecond, None)
+        );
+        assert_eq!(
+            sql_type_str_to_arrow_type("TIMESTAMP(3)").unwrap(),
+            DataType::Timestamp(TimeUnit::Millisecond, None)
+        );
+        assert_eq!(
+            sql_type_str_to_arrow_type("TIMESTAMP").unwrap(),
+            DataType::Timestamp(TimeUnit::Microsecond, None)
+        );
+        assert_eq!(
+            sql_type_str_to_arrow_type("TIMESTAMPTZ").unwrap(),
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
+        );
     }
 }

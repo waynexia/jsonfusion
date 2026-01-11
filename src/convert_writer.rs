@@ -10,10 +10,11 @@ use arrow::array::builder::make_builder;
 use arrow::array::{
     Array, ArrayBuilder, ArrayRef, BooleanBuilder, Float32Builder, Float64Builder, Int8Builder,
     Int16Builder, Int32Builder, Int64Builder, ListBuilder, NullArray, NullBuilder, RecordBatch,
-    StringBuilder, StructArray, StructBuilder, UInt8Builder, UInt16Builder, UInt32Builder,
-    UInt64Array, UInt64Builder, new_null_array,
+    StringBuilder, StructArray, StructBuilder, TimestampMicrosecondBuilder,
+    TimestampMillisecondBuilder, TimestampNanosecondBuilder, TimestampSecondBuilder, UInt8Builder,
+    UInt16Builder, UInt32Builder, UInt64Array, UInt64Builder, new_null_array,
 };
-use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use datafusion::execution::TaskContext;
 use datafusion::physical_expr::{Distribution, EquivalenceProperties};
 use datafusion::physical_expr_common::sort_expr::{LexRequirement, OrderingRequirements};
@@ -1539,6 +1540,7 @@ impl JsonColumnProcessor {
             | DataType::Int16
             | DataType::Int32
             | DataType::Int64
+            | DataType::Timestamp(_, _)
             | DataType::UInt8
             | DataType::UInt16
             | DataType::UInt32
@@ -1664,6 +1666,102 @@ impl JsonColumnProcessor {
                 } else {
                     return Err(datafusion_common::DataFusionError::Internal(
                         "Builder type mismatch for Int64".to_string(),
+                    ));
+                }
+            }
+            (DataType::Timestamp(TimeUnit::Second, _), Some(json_value)) => {
+                if let Some(ts_builder) = builder
+                    .as_any_mut()
+                    .downcast_mut::<TimestampSecondBuilder>()
+                {
+                    match json_value {
+                        OwnedValue::Static(simd_json::StaticNode::I64(i)) => {
+                            ts_builder.append_value(*i);
+                        }
+                        OwnedValue::Static(simd_json::StaticNode::U64(u)) => {
+                            if *u <= i64::MAX as u64 {
+                                ts_builder.append_value(*u as i64);
+                            } else {
+                                ts_builder.append_null();
+                            }
+                        }
+                        _ => ts_builder.append_null(),
+                    }
+                } else {
+                    return Err(datafusion_common::DataFusionError::Internal(
+                        "Builder type mismatch for TimestampSecond".to_string(),
+                    ));
+                }
+            }
+            (DataType::Timestamp(TimeUnit::Millisecond, _), Some(json_value)) => {
+                if let Some(ts_builder) = builder
+                    .as_any_mut()
+                    .downcast_mut::<TimestampMillisecondBuilder>()
+                {
+                    match json_value {
+                        OwnedValue::Static(simd_json::StaticNode::I64(i)) => {
+                            ts_builder.append_value(*i);
+                        }
+                        OwnedValue::Static(simd_json::StaticNode::U64(u)) => {
+                            if *u <= i64::MAX as u64 {
+                                ts_builder.append_value(*u as i64);
+                            } else {
+                                ts_builder.append_null();
+                            }
+                        }
+                        _ => ts_builder.append_null(),
+                    }
+                } else {
+                    return Err(datafusion_common::DataFusionError::Internal(
+                        "Builder type mismatch for TimestampMillisecond".to_string(),
+                    ));
+                }
+            }
+            (DataType::Timestamp(TimeUnit::Microsecond, _), Some(json_value)) => {
+                if let Some(ts_builder) = builder
+                    .as_any_mut()
+                    .downcast_mut::<TimestampMicrosecondBuilder>()
+                {
+                    match json_value {
+                        OwnedValue::Static(simd_json::StaticNode::I64(i)) => {
+                            ts_builder.append_value(*i);
+                        }
+                        OwnedValue::Static(simd_json::StaticNode::U64(u)) => {
+                            if *u <= i64::MAX as u64 {
+                                ts_builder.append_value(*u as i64);
+                            } else {
+                                ts_builder.append_null();
+                            }
+                        }
+                        _ => ts_builder.append_null(),
+                    }
+                } else {
+                    return Err(datafusion_common::DataFusionError::Internal(
+                        "Builder type mismatch for TimestampMicrosecond".to_string(),
+                    ));
+                }
+            }
+            (DataType::Timestamp(TimeUnit::Nanosecond, _), Some(json_value)) => {
+                if let Some(ts_builder) = builder
+                    .as_any_mut()
+                    .downcast_mut::<TimestampNanosecondBuilder>()
+                {
+                    match json_value {
+                        OwnedValue::Static(simd_json::StaticNode::I64(i)) => {
+                            ts_builder.append_value(*i);
+                        }
+                        OwnedValue::Static(simd_json::StaticNode::U64(u)) => {
+                            if *u <= i64::MAX as u64 {
+                                ts_builder.append_value(*u as i64);
+                            } else {
+                                ts_builder.append_null();
+                            }
+                        }
+                        _ => ts_builder.append_null(),
+                    }
+                } else {
+                    return Err(datafusion_common::DataFusionError::Internal(
+                        "Builder type mismatch for TimestampNanosecond".to_string(),
                     ));
                 }
             }
@@ -1961,6 +2059,82 @@ impl JsonColumnProcessor {
                     }
                 }
             }
+            DataType::Timestamp(TimeUnit::Second, _) => {
+                if let Some(ts_builder) =
+                    struct_builder.field_builder::<TimestampSecondBuilder>(field_index)
+                {
+                    match json_value {
+                        Some(OwnedValue::Static(simd_json::StaticNode::I64(i))) => {
+                            ts_builder.append_value(*i);
+                        }
+                        Some(OwnedValue::Static(simd_json::StaticNode::U64(u))) => {
+                            if *u <= i64::MAX as u64 {
+                                ts_builder.append_value(*u as i64);
+                            } else {
+                                ts_builder.append_null();
+                            }
+                        }
+                        _ => ts_builder.append_null(),
+                    }
+                }
+            }
+            DataType::Timestamp(TimeUnit::Millisecond, _) => {
+                if let Some(ts_builder) =
+                    struct_builder.field_builder::<TimestampMillisecondBuilder>(field_index)
+                {
+                    match json_value {
+                        Some(OwnedValue::Static(simd_json::StaticNode::I64(i))) => {
+                            ts_builder.append_value(*i);
+                        }
+                        Some(OwnedValue::Static(simd_json::StaticNode::U64(u))) => {
+                            if *u <= i64::MAX as u64 {
+                                ts_builder.append_value(*u as i64);
+                            } else {
+                                ts_builder.append_null();
+                            }
+                        }
+                        _ => ts_builder.append_null(),
+                    }
+                }
+            }
+            DataType::Timestamp(TimeUnit::Microsecond, _) => {
+                if let Some(ts_builder) =
+                    struct_builder.field_builder::<TimestampMicrosecondBuilder>(field_index)
+                {
+                    match json_value {
+                        Some(OwnedValue::Static(simd_json::StaticNode::I64(i))) => {
+                            ts_builder.append_value(*i);
+                        }
+                        Some(OwnedValue::Static(simd_json::StaticNode::U64(u))) => {
+                            if *u <= i64::MAX as u64 {
+                                ts_builder.append_value(*u as i64);
+                            } else {
+                                ts_builder.append_null();
+                            }
+                        }
+                        _ => ts_builder.append_null(),
+                    }
+                }
+            }
+            DataType::Timestamp(TimeUnit::Nanosecond, _) => {
+                if let Some(ts_builder) =
+                    struct_builder.field_builder::<TimestampNanosecondBuilder>(field_index)
+                {
+                    match json_value {
+                        Some(OwnedValue::Static(simd_json::StaticNode::I64(i))) => {
+                            ts_builder.append_value(*i);
+                        }
+                        Some(OwnedValue::Static(simd_json::StaticNode::U64(u))) => {
+                            if *u <= i64::MAX as u64 {
+                                ts_builder.append_value(*u as i64);
+                            } else {
+                                ts_builder.append_null();
+                            }
+                        }
+                        _ => ts_builder.append_null(),
+                    }
+                }
+            }
             DataType::UInt8 => {
                 if let Some(int_builder) = struct_builder.field_builder::<UInt8Builder>(field_index)
                 {
@@ -2171,6 +2345,38 @@ impl JsonColumnProcessor {
                     int_builder.append_null();
                 }
             }
+            DataType::Timestamp(TimeUnit::Second, _) => {
+                if let Some(ts_builder) = builder
+                    .as_any_mut()
+                    .downcast_mut::<TimestampSecondBuilder>()
+                {
+                    ts_builder.append_null();
+                }
+            }
+            DataType::Timestamp(TimeUnit::Millisecond, _) => {
+                if let Some(ts_builder) = builder
+                    .as_any_mut()
+                    .downcast_mut::<TimestampMillisecondBuilder>()
+                {
+                    ts_builder.append_null();
+                }
+            }
+            DataType::Timestamp(TimeUnit::Microsecond, _) => {
+                if let Some(ts_builder) = builder
+                    .as_any_mut()
+                    .downcast_mut::<TimestampMicrosecondBuilder>()
+                {
+                    ts_builder.append_null();
+                }
+            }
+            DataType::Timestamp(TimeUnit::Nanosecond, _) => {
+                if let Some(ts_builder) = builder
+                    .as_any_mut()
+                    .downcast_mut::<TimestampNanosecondBuilder>()
+                {
+                    ts_builder.append_null();
+                }
+            }
             DataType::UInt8 => {
                 if let Some(uint_builder) = builder.as_any_mut().downcast_mut::<UInt8Builder>() {
                     uint_builder.append_null();
@@ -2319,9 +2525,11 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    use arrow::array::{ArrayRef, Int64Array, NullArray, StringArray, StructArray};
+    use arrow::array::{
+        ArrayRef, Int64Array, NullArray, StringArray, StructArray, TimestampMicrosecondArray,
+    };
     use arrow::compute::CastOptions;
-    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
     use arrow::record_batch::RecordBatch;
     use datafusion::datasource::{MemTable, TableProvider};
     use parquet::arrow::ArrowWriter;
@@ -2590,6 +2798,57 @@ mod tests {
 
         let result = ConvertWriterExec::process_json_columns(&batch, &json_columns, &json_hints);
         assert!(result.is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_jsonfusion_hint_writes_timestamp_microsecond() -> Result<()> {
+        let hints = vec![crate::jsonfusion_hints::JsonFusionPathHintSpec {
+            path: "time_us".to_string(),
+            sql_type: "TIMESTAMP(6)".to_string(),
+            nullable: true,
+        }];
+        let encoded =
+            crate::jsonfusion_hints::encode_jsonfusion_hints(&hints)?.expect("hints should encode");
+
+        let mut metadata = HashMap::new();
+        metadata.insert("JSONFUSION".to_string(), "true".to_string());
+        metadata.insert(
+            crate::jsonfusion_hints::JSONFUSION_HINTS_KEY.to_string(),
+            encoded,
+        );
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("data", DataType::Utf8, true).with_metadata(metadata),
+        ]));
+
+        let json_columns = vec!["data".to_string()];
+        let json_hints = ConvertWriterExec::jsonfusion_type_hints_from_schema(&schema)?;
+
+        let json_array = Arc::new(StringArray::from(vec![Some(r#"{"time_us": 1}"#)]));
+        let batch = RecordBatch::try_new(schema, vec![json_array])?;
+
+        let processed =
+            ConvertWriterExec::process_json_columns(&batch, &json_columns, &json_hints)?;
+
+        let data_array = processed
+            .column(0)
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .expect("data struct array");
+        let Some(ts_col) = data_array.column_by_name("time_us") else {
+            panic!("expected time_us field");
+        };
+        assert_eq!(
+            ts_col.data_type(),
+            &DataType::Timestamp(TimeUnit::Microsecond, None)
+        );
+        let ts_array = ts_col
+            .as_any()
+            .downcast_ref::<TimestampMicrosecondArray>()
+            .expect("time_us timestamp array");
+        assert_eq!(ts_array.value(0), 1);
 
         Ok(())
     }
