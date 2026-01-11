@@ -344,22 +344,27 @@ fn hint_type_for_jsonfusion_path(
     let Some(field) = field else {
         return Ok(None);
     };
-    if !is_jsonfusion_field(field) {
-        return Ok(None);
+
+    let segments: Vec<&str> = path.split('.').collect();
+
+    if let Some(encoded) = field.metadata().get(JSONFUSION_HINTS_KEY) {
+        let specs = decode_jsonfusion_hints(encoded)?;
+        let hints = specs_to_hints(&specs)?;
+        let segments_owned: Vec<String> = segments.iter().map(|s| s.to_string()).collect();
+        let Some(hint_type) = hint_type_from_path(&hints, &segments_owned) else {
+            return Ok(None);
+        };
+        if matches!(hint_type, DataType::Null) {
+            return Ok(None);
+        }
+        return Ok(Some(hint_type));
     }
-    let Some(encoded) = field.metadata().get(JSONFUSION_HINTS_KEY) else {
+
+    let Some(inferred) = infer_jsonfusion_type_from_schema(field.data_type(), &segments) else {
         return Ok(None);
     };
-    let specs = decode_jsonfusion_hints(encoded)?;
-    let hints = specs_to_hints(&specs)?;
-    let segments: Vec<String> = path.split('.').map(|segment| segment.to_string()).collect();
-    let Some(hint_type) = hint_type_from_path(&hints, &segments) else {
-        return Ok(None);
-    };
-    if matches!(hint_type, DataType::Null) {
-        return Ok(None);
-    }
-    Ok(Some(hint_type))
+
+    Ok(Some(inferred))
 }
 
 fn hint_type_from_path(hints: &[JsonFusionPathHint], path: &[String]) -> Option<DataType> {
@@ -367,6 +372,28 @@ fn hint_type_from_path(hints: &[JsonFusionPathHint], path: &[String]) -> Option<
         .iter()
         .find(|hint| hint.path == path)
         .map(|hint| hint.data_type.clone())
+}
+
+fn infer_jsonfusion_type_from_schema(data_type: &DataType, segments: &[&str]) -> Option<DataType> {
+    if segments.is_empty() {
+        return None;
+    }
+
+    let mut current = data_type;
+    for segment in segments {
+        let DataType::Struct(fields) = current else {
+            return None;
+        };
+
+        let child = fields.iter().find(|field| field.name() == *segment)?;
+        current = child.data_type();
+    }
+
+    if current.is_nested() || matches!(current, DataType::Null) {
+        return None;
+    }
+
+    Some(current.clone())
 }
 
 fn add_type_hint(expr: Expr, hint_type: &DataType) -> Result<(Expr, bool)> {
@@ -1537,6 +1564,36 @@ mod tests {
         let args = get_field_typed_args(&p.expr[0]);
         assert_eq!(args.len(), 3);
         assert_eq!(hint_data_type(args), DataType::Int64);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_struct_schema_sets_get_field_typed_type_hint() -> datafusion_common::Result<()> {
+        let ctx = SessionContext::new();
+
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "data",
+            DataType::Struct(vec![Field::new("a", DataType::Utf8, true)].into()),
+            true,
+        )]));
+        let batch = RecordBatch::new_empty(schema.clone());
+        let table = datafusion::datasource::MemTable::try_new(schema, vec![vec![batch]])?;
+        ctx.register_table("t", Arc::new(table))?;
+
+        let df = ctx.table("t").await?;
+        let expr = get_field_typed(col("data"), "a", None);
+        let plan = df.select(vec![expr])?.logical_plan().clone();
+
+        let rule = GetFieldTypedTypeInferenceRule::new();
+        let analyzed = rule.analyze(plan, &ConfigOptions::new())?;
+
+        let LogicalPlan::Projection(p) = analyzed else {
+            panic!("expected projection");
+        };
+        let args = get_field_typed_args(&p.expr[0]);
+        assert_eq!(args.len(), 3);
+        assert_eq!(hint_data_type(args), DataType::Utf8);
 
         Ok(())
     }

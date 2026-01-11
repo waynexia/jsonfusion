@@ -11,7 +11,8 @@ use datafusion::dataframe::DataFrameWriteOptions;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast::{
-    CopyOption, CopySource, CopyTarget, DataType as SqlDataType, Ident, ObjectName, Statement,
+    CopyOption, CopySource, CopyTarget, CreateTableOptions, DataType as SqlDataType, Ident,
+    ObjectName, Statement,
 };
 use datafusion_common::{DFSchema, DataFusionError, Result, TableReference};
 use datafusion_expr::dml::InsertOp;
@@ -34,6 +35,16 @@ pub struct JsonFusionCreateTableHook {
 impl JsonFusionCreateTableHook {
     pub fn new(create_table_state: Arc<RwLock<JsonFusionCreateTableState>>) -> Self {
         Self { create_table_state }
+    }
+
+    fn table_options_is_empty(table_options: &CreateTableOptions) -> bool {
+        match table_options {
+            CreateTableOptions::None => true,
+            CreateTableOptions::With(opts)
+            | CreateTableOptions::Options(opts)
+            | CreateTableOptions::Plain(opts)
+            | CreateTableOptions::TableProperties(opts) => opts.is_empty(),
+        }
     }
 
     fn record_create_table_hints(
@@ -160,6 +171,33 @@ impl QueryHook for JsonFusionCreateTableHook {
         session_context: &SessionContext,
         _client: &mut (dyn ClientInfo + Send + Sync),
     ) -> Option<PgWireResult<Response>> {
+        if let Statement::CreateTable(create_table) = statement
+            && !Self::table_options_is_empty(&create_table.table_options)
+        {
+            if let Err(err) = self.record_create_table_hints(statement, session_context) {
+                return Some(Err(PgWireError::ApiError(Box::new(err))));
+            }
+
+            let mut stripped = create_table.clone();
+            stripped.table_options = CreateTableOptions::default();
+            let sql = Statement::CreateTable(stripped).to_string();
+
+            let result: PgWireResult<Response> = async {
+                session_context
+                    .sql(&sql)
+                    .await
+                    .map_err(|e| PgWireError::ApiError(Box::new(e)))?
+                    .collect()
+                    .await
+                    .map_err(|e| PgWireError::ApiError(Box::new(e)))?;
+
+                Ok(Response::Execution(Tag::new("CREATE TABLE")))
+            }
+            .await;
+
+            return Some(result);
+        }
+
         match self.record_create_table_hints(statement, session_context) {
             Ok(()) => None,
             Err(err) => Some(Err(PgWireError::ApiError(Box::new(err)))),
@@ -172,6 +210,22 @@ impl QueryHook for JsonFusionCreateTableHook {
         session_context: &SessionContext,
         _client: &(dyn ClientInfo + Send + Sync),
     ) -> Option<PgWireResult<LogicalPlan>> {
+        if let Statement::CreateTable(create_table) = sql
+            && !Self::table_options_is_empty(&create_table.table_options)
+        {
+            if let Err(err) = self.record_create_table_hints(sql, session_context) {
+                return Some(Err(PgWireError::ApiError(Box::new(err))));
+            }
+
+            let schema = Arc::new(DFSchema::empty());
+            return Some(Ok(LogicalPlan::EmptyRelation(
+                datafusion::logical_expr::EmptyRelation {
+                    produce_one_row: false,
+                    schema,
+                },
+            )));
+        }
+
         match self.record_create_table_hints(sql, session_context) {
             Ok(()) => None,
             Err(err) => Some(Err(PgWireError::ApiError(Box::new(err)))),
@@ -180,13 +234,44 @@ impl QueryHook for JsonFusionCreateTableHook {
 
     async fn handle_extended_query(
         &self,
-        _statement: &Statement,
+        statement: &Statement,
         _logical_plan: &LogicalPlan,
         _params: &ParamValues,
-        _session_context: &SessionContext,
+        session_context: &SessionContext,
         _client: &mut (dyn ClientInfo + Send + Sync),
     ) -> Option<PgWireResult<Response>> {
-        None
+        let Statement::CreateTable(create_table) = statement else {
+            return None;
+        };
+        if Self::table_options_is_empty(&create_table.table_options) {
+            return None;
+        }
+
+        // We execute CREATE TABLE with `WITH (...)` by stripping the table options and
+        // relying on the `JsonFusionCreateTableHook` state to pass options into
+        // `SchemaProvider::register_table`.
+        if let Err(err) = self.record_create_table_hints(statement, session_context) {
+            return Some(Err(PgWireError::ApiError(Box::new(err))));
+        }
+
+        let mut stripped = create_table.clone();
+        stripped.table_options = CreateTableOptions::default();
+        let sql = Statement::CreateTable(stripped).to_string();
+
+        Some(
+            async {
+                session_context
+                    .sql(&sql)
+                    .await
+                    .map_err(|e| PgWireError::ApiError(Box::new(e)))?
+                    .collect()
+                    .await
+                    .map_err(|e| PgWireError::ApiError(Box::new(e)))?;
+
+                Ok(Response::Execution(Tag::new("CREATE TABLE")))
+            }
+            .await,
+        )
     }
 }
 

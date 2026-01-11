@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+ahash = "0.8"
 anyhow = "1.0.99"
 arrow = "57"
 arrow-schema = { version = "57", features = ["serde"] }
@@ -14,8 +15,11 @@ datafusion = "51"
 datafusion-common = "51"
 datafusion-expr = "51"
 datafusion-pg-catalog = "0.13"
+datafusion-physical-expr-common = "51"
 datafusion-postgres = "0.13"
+datafusion-pruning = "51"
 futures = "0.3.31"
+hashbrown = "0.14"
 object_store = "0.12.3"
 parquet = { version = "57", features = ["experimental"] }
 serde = { version = "1.0.219", features = ["derive"] }

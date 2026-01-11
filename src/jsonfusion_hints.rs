@@ -84,7 +84,7 @@ fn parse_hint_specs_from_tokens(tokens: &[String]) -> Result<Vec<JsonFusionPathH
     let mut idx = 0;
 
     while idx < tokens.len() {
-        let path = tokens[idx].clone();
+        let path = normalize_jsonfusion_hint_path_token(&tokens[idx])?;
         idx += 1;
         if idx >= tokens.len() {
             return Err(DataFusionError::Plan(format!(
@@ -118,6 +118,30 @@ fn parse_hint_specs_from_tokens(tokens: &[String]) -> Result<Vec<JsonFusionPathH
     }
 
     Ok(hints)
+}
+
+fn normalize_jsonfusion_hint_path_token(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(DataFusionError::Plan(
+            "JSONFusion path cannot be empty".to_string(),
+        ));
+    }
+
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        // sqlparser keeps quoted identifiers as `"name"`. Normalize these so hints can match
+        // runtime get_field_typed paths like `a.b`.
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let inner = inner.replace("\"\"", "\"");
+        if inner.trim().is_empty() {
+            return Err(DataFusionError::Plan(
+                "JSONFusion path cannot be empty".to_string(),
+            ));
+        }
+        return Ok(inner);
+    }
+
+    Ok(trimmed.to_string())
 }
 
 fn parse_type_tokens(tokens: &[String]) -> Result<(String, usize)> {
@@ -279,6 +303,33 @@ mod tests {
                 JsonFusionPathHintSpec {
                     path: "name".to_string(),
                     sql_type: "String".to_string(),
+                    nullable: true,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_quoted_nested_jsonfusion_hint_specs() {
+        let tokens = vec![
+            "\"commit.operation\"".to_string(),
+            "TEXT".to_string(),
+            "\"commit.collection\"".to_string(),
+            "TEXT".to_string(),
+        ];
+
+        let hints = parse_jsonfusion_type_modifiers("data", &tokens).unwrap();
+        assert_eq!(
+            hints,
+            vec![
+                JsonFusionPathHintSpec {
+                    path: "commit.operation".to_string(),
+                    sql_type: "TEXT".to_string(),
+                    nullable: true,
+                },
+                JsonFusionPathHintSpec {
+                    path: "commit.collection".to_string(),
+                    sql_type: "TEXT".to_string(),
                     nullable: true,
                 },
             ]

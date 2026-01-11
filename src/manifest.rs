@@ -469,6 +469,7 @@ mod tests {
                 compression: ParquetCompression::Gzip { level: 9 },
                 dictionary_enabled: Some(false),
                 dictionary_page_size_limit: 123,
+                ..Default::default()
             },
         };
         manifest.set_table_options(expected.clone()).await.unwrap();

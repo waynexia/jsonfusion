@@ -11,7 +11,7 @@ use datafusion::physical_expr::expressions::{Column, Literal};
 use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::ExecutionPlan;
-use datafusion::physical_plan::aggregates::AggregateExec;
+use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
@@ -20,6 +20,7 @@ use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMerge
 use datafusion_common::ScalarValue;
 use tracing::{Level, debug};
 
+use crate::jsonfusion_group_count_distinct_exec::JsonFusionGroupCountDistinctExec;
 use crate::jsonfusion_parquet_leaf_projection::JsonFusionParquetLeafProjectionSource;
 use crate::jsonfusion_value_counts_exec::JsonFusionValueCountsExec;
 
@@ -174,6 +175,44 @@ impl PhysicalOptimizerRule for JsonFusionValueCountsPushdownRule {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct JsonFusionGroupCountDistinctPushdownRule {}
+
+impl PhysicalOptimizerRule for JsonFusionGroupCountDistinctPushdownRule {
+    fn optimize(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        _config: &ConfigOptions,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let mut data_source_execs = Vec::new();
+        collect_data_source_execs(&plan, &mut data_source_execs);
+        if data_source_execs.len() != 1 {
+            debug!(
+                data_source_execs = data_source_execs.len(),
+                "jsonfusion_group_count_distinct_pushdown: skip (expected 1 DataSourceExec)"
+            );
+            return Ok(plan);
+        }
+
+        if contains_filter_exec(&plan) {
+            debug!("jsonfusion_group_count_distinct_pushdown: skip (FilterExec present)");
+            return Ok(plan);
+        }
+
+        let scan_plan = Arc::clone(&data_source_execs[0]);
+        let rewritten = rewrite_plan_with_group_count_distinct(plan, &scan_plan)?;
+        Ok(rewritten)
+    }
+
+    fn name(&self) -> &str {
+        "jsonfusion_group_count_distinct_pushdown"
+    }
+
+    fn schema_check(&self) -> bool {
+        false
+    }
+}
+
 fn contains_filter_exec(plan: &Arc<dyn ExecutionPlan>) -> bool {
     if plan.as_any().is::<FilterExec>() {
         return true;
@@ -202,6 +241,162 @@ fn find_count_star_group_by_get_field_typed(
     }
 
     Ok(None)
+}
+
+fn rewrite_plan_with_group_count_distinct(
+    plan: Arc<dyn ExecutionPlan>,
+    scan_plan: &Arc<dyn ExecutionPlan>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let new_children = plan
+        .children()
+        .into_iter()
+        .map(|child| rewrite_plan_with_group_count_distinct(Arc::clone(child), scan_plan))
+        .collect::<Result<Vec<_>>>()?;
+
+    let plan = plan.with_new_children(new_children)?;
+
+    let Some(aggregate) = plan.as_any().downcast_ref::<AggregateExec>() else {
+        return Ok(plan);
+    };
+
+    if !matches!(aggregate.mode(), AggregateMode::FinalPartitioned) {
+        return Ok(plan);
+    }
+
+    let Some(partial_aggregate) = find_child_partial_aggregate(aggregate.input()) else {
+        return Ok(plan);
+    };
+
+    let Some((root_column, group_path, distinct_path, group_returns_json)) =
+        extract_group_count_distinct_spec(partial_aggregate)?
+    else {
+        return Ok(plan);
+    };
+
+    let exec = JsonFusionGroupCountDistinctExec::try_new(
+        aggregate.schema(),
+        Arc::clone(scan_plan),
+        root_column,
+        group_path,
+        distinct_path,
+        group_returns_json,
+    )?;
+
+    debug!("jsonfusion_group_count_distinct_pushdown: applied");
+
+    Ok(Arc::new(exec))
+}
+
+fn find_child_partial_aggregate(plan: &Arc<dyn ExecutionPlan>) -> Option<&AggregateExec> {
+    if let Some(aggregate) = plan.as_any().downcast_ref::<AggregateExec>()
+        && matches!(aggregate.mode(), AggregateMode::Partial)
+    {
+        return Some(aggregate);
+    }
+
+    for child in plan.children() {
+        if let Some(found) = find_child_partial_aggregate(child) {
+            return Some(found);
+        }
+    }
+
+    None
+}
+
+fn extract_group_count_distinct_spec(
+    aggregate: &AggregateExec,
+) -> Result<Option<(String, String, String, bool)>> {
+    if aggregate.group_expr().expr().len() != 1 || !aggregate.group_expr().null_expr().is_empty() {
+        return Ok(None);
+    }
+
+    if aggregate.aggr_expr().len() != 2 || aggregate.filter_expr().iter().any(|expr| expr.is_some())
+    {
+        return Ok(None);
+    }
+
+    let Some((root_column, group_path, group_returns_json)) =
+        extract_group_by_get_field_typed(aggregate)?
+    else {
+        return Ok(None);
+    };
+
+    let mut saw_count_star = false;
+    let mut distinct_path: Option<String> = None;
+
+    for aggr in aggregate.aggr_expr() {
+        if aggr.fun().name() != "count" {
+            return Ok(None);
+        }
+
+        let args = aggr.expressions();
+        if aggr.is_distinct() {
+            if args.len() != 1 {
+                return Ok(None);
+            }
+            let Some(fun) = args[0].as_any().downcast_ref::<ScalarFunctionExpr>() else {
+                return Ok(None);
+            };
+            if fun.name() != "get_field_typed" || !matches!(fun.args().len(), 2 | 3) {
+                return Ok(None);
+            }
+            let Some(arg_root) = extract_column_name(fun.args().first()) else {
+                return Ok(None);
+            };
+            if arg_root != root_column {
+                return Ok(None);
+            }
+            let Some(path) = extract_literal_string(fun.args().get(1)) else {
+                return Ok(None);
+            };
+            distinct_path = Some(path);
+        } else if args.len() == 1 && is_literal_one(&args[0]) {
+            saw_count_star = true;
+        } else {
+            return Ok(None);
+        }
+    }
+
+    if !saw_count_star {
+        return Ok(None);
+    }
+
+    let Some(distinct_path) = distinct_path else {
+        return Ok(None);
+    };
+
+    Ok(Some((
+        root_column,
+        group_path,
+        distinct_path,
+        group_returns_json,
+    )))
+}
+
+fn extract_group_by_get_field_typed(
+    aggregate: &AggregateExec,
+) -> Result<Option<(String, String, bool)>> {
+    let group_expr = &aggregate.group_expr().expr()[0].0;
+    let Some(group_fun) = group_expr.as_any().downcast_ref::<ScalarFunctionExpr>() else {
+        return Ok(None);
+    };
+    if group_fun.name() != "get_field_typed" || !matches!(group_fun.args().len(), 2 | 3) {
+        return Ok(None);
+    }
+    let group_returns_json = group_fun.args().len() == 2;
+
+    let Some(root_column) = extract_column_name(group_fun.args().first()) else {
+        return Ok(None);
+    };
+    let Some(path) = extract_literal_string(group_fun.args().get(1)) else {
+        return Ok(None);
+    };
+
+    if path.trim().is_empty() {
+        return Ok(None);
+    }
+
+    Ok(Some((root_column, path, group_returns_json)))
 }
 
 fn extract_count_star_group_by_get_field_typed(
@@ -530,12 +725,11 @@ fn rewrite_plan_with_pruned_scan(
         );
     }
 
-    let should_swap_to_leaf_source = updated_scan.file_source.filter().is_none()
-        && updated_scan
-            .file_source
-            .as_any()
-            .downcast_ref::<JsonFusionParquetLeafProjectionSource>()
-            .is_none()
+    let should_swap_to_leaf_source = updated_scan
+        .file_source
+        .as_any()
+        .downcast_ref::<JsonFusionParquetLeafProjectionSource>()
+        .is_none()
         && updated_scan
             .file_source
             .as_any()

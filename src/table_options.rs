@@ -2,9 +2,10 @@ use datafusion::sql::sqlparser::ast::{CreateTableOptions, Expr, SqlOption, Value
 use datafusion_common::{DataFusionError, Result};
 use parquet::basic::{BrotliLevel, Compression, GzipLevel, ZstdLevel};
 use parquet::file::properties::WriterProperties;
+use parquet::schema::types::ColumnPath;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct JsonFusionTableOptions {
     pub parquet: ParquetWriterOptions,
 }
@@ -48,9 +49,27 @@ impl JsonFusionTableOptions {
                 "dictionary_page_size_limit" | "parquet_dictionary_page_size_limit" => {
                     parsed.dictionary_page_size_limit = Some(parse_usize_expr(value, &key)?);
                 }
+                "max_row_group_size"
+                | "parquet_max_row_group_size"
+                | "row_group_size"
+                | "parquet_row_group_size" => {
+                    parsed.max_row_group_size = Some(parse_usize_expr(value, &key)?);
+                }
+                "bloom_filter_on_write" | "parquet_bloom_filter_on_write" => {
+                    parsed.bloom_filter_on_write = Some(parse_bool_expr(value, &key)?);
+                }
+                "bloom_filter_columns" | "parquet_bloom_filter_columns" => {
+                    parsed.bloom_filter_columns = Some(parse_string_like_expr(value)?);
+                }
+                "bloom_filter_ndv" | "parquet_bloom_filter_ndv" => {
+                    parsed.bloom_filter_ndv = Some(parse_u64_expr(value, &key)?);
+                }
+                "bloom_filter_fpp" | "parquet_bloom_filter_fpp" => {
+                    parsed.bloom_filter_fpp = Some(parse_f64_expr(value, &key)?);
+                }
                 _ => {
                     return Err(DataFusionError::Plan(format!(
-                        "Unknown JSONFusion table option '{key}'. Supported options: compression, zstd_level, gzip_level, brotli_level, enable_dict, dictionary_page_size_limit"
+                        "Unknown JSONFusion table option '{key}'. Supported options: compression, zstd_level, gzip_level, brotli_level, enable_dict, dictionary_page_size_limit, max_row_group_size, bloom_filter_on_write, bloom_filter_columns, bloom_filter_ndv, bloom_filter_fpp"
                     )));
                 }
             }
@@ -70,15 +89,40 @@ impl JsonFusionTableOptions {
             builder = builder.set_dictionary_enabled(enabled);
         }
 
+        builder = builder.set_max_row_group_size(self.parquet.max_row_group_size);
+
+        if self.parquet.bloom_filter_on_write {
+            if self.parquet.bloom_filter_columns.is_empty() {
+                builder = builder
+                    .set_bloom_filter_enabled(true)
+                    .set_bloom_filter_ndv(self.parquet.bloom_filter_ndv)
+                    .set_bloom_filter_fpp(self.parquet.bloom_filter_fpp);
+            } else {
+                for parts in &self.parquet.bloom_filter_columns {
+                    let path = ColumnPath::from(parts.clone());
+                    builder = builder
+                        .set_column_bloom_filter_enabled(path.clone(), true)
+                        .set_column_bloom_filter_ndv(path.clone(), self.parquet.bloom_filter_ndv)
+                        .set_column_bloom_filter_fpp(path, self.parquet.bloom_filter_fpp);
+                }
+            }
+        }
+
         builder.build()
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct ParquetWriterOptions {
     pub compression: ParquetCompression,
     pub dictionary_enabled: Option<bool>,
     pub dictionary_page_size_limit: usize,
+    pub max_row_group_size: usize,
+    pub bloom_filter_on_write: bool,
+    pub bloom_filter_columns: Vec<Vec<String>>,
+    pub bloom_filter_ndv: u64,
+    pub bloom_filter_fpp: f64,
 }
 
 impl Default for ParquetWriterOptions {
@@ -87,6 +131,11 @@ impl Default for ParquetWriterOptions {
             compression: ParquetCompression::Zstd { level: 6 },
             dictionary_enabled: None,
             dictionary_page_size_limit: 64 * 1024 * 1024,
+            max_row_group_size: 1024 * 1024,
+            bloom_filter_on_write: false,
+            bloom_filter_columns: Vec::new(),
+            bloom_filter_ndv: 1_000_000,
+            bloom_filter_fpp: 0.05,
         }
     }
 }
@@ -105,10 +154,58 @@ impl ParquetWriterOptions {
             None => Self::default().dictionary_page_size_limit,
         };
 
+        let max_row_group_size = match parsed.max_row_group_size {
+            Some(size) if size > 0 => size,
+            Some(_) => {
+                return Err(DataFusionError::Plan(
+                    "max_row_group_size must be > 0".to_string(),
+                ));
+            }
+            None => Self::default().max_row_group_size,
+        };
+
+        let bloom_filter_columns = match parsed.bloom_filter_columns {
+            Some(raw) => parse_bloom_filter_columns_list(&raw)?,
+            None => Self::default().bloom_filter_columns,
+        };
+
+        let bloom_filter_on_write = parsed.bloom_filter_on_write.unwrap_or(false);
+
+        let bloom_filter_ndv = match parsed.bloom_filter_ndv {
+            Some(ndv) if ndv > 0 => ndv,
+            Some(_) => {
+                return Err(DataFusionError::Plan(
+                    "bloom_filter_ndv must be > 0".to_string(),
+                ));
+            }
+            None => {
+                if bloom_filter_on_write {
+                    max_row_group_size as u64
+                } else {
+                    Self::default().bloom_filter_ndv
+                }
+            }
+        };
+
+        let bloom_filter_fpp = match parsed.bloom_filter_fpp {
+            Some(fpp) if fpp > 0.0 && fpp < 1.0 => fpp,
+            Some(_) => {
+                return Err(DataFusionError::Plan(
+                    "bloom_filter_fpp must be between 0 and 1".to_string(),
+                ));
+            }
+            None => Self::default().bloom_filter_fpp,
+        };
+
         Ok(Self {
             compression,
             dictionary_enabled: parsed.dictionary_enabled,
             dictionary_page_size_limit,
+            max_row_group_size,
+            bloom_filter_on_write,
+            bloom_filter_columns,
+            bloom_filter_ndv,
+            bloom_filter_fpp,
         })
     }
 }
@@ -272,6 +369,11 @@ struct ParsedTableOptions {
     brotli_level: Option<u32>,
     dictionary_enabled: Option<bool>,
     dictionary_page_size_limit: Option<usize>,
+    max_row_group_size: Option<usize>,
+    bloom_filter_on_write: Option<bool>,
+    bloom_filter_columns: Option<String>,
+    bloom_filter_ndv: Option<u64>,
+    bloom_filter_fpp: Option<f64>,
 }
 
 fn parse_string_like_expr(expr: &Expr) -> Result<String> {
@@ -332,10 +434,55 @@ fn parse_u32_expr(expr: &Expr, key: &str) -> Result<u32> {
         .map_err(|e| DataFusionError::Plan(format!("Invalid value {raw:?} for {key}: {e}")))
 }
 
+fn parse_u64_expr(expr: &Expr, key: &str) -> Result<u64> {
+    let raw = parse_string_like_expr(expr)?;
+    raw.parse::<u64>()
+        .map_err(|e| DataFusionError::Plan(format!("Invalid value {raw:?} for {key}: {e}")))
+}
+
 fn parse_i32_expr(expr: &Expr, key: &str) -> Result<i32> {
     let raw = parse_string_like_expr(expr)?;
     raw.parse::<i32>()
         .map_err(|e| DataFusionError::Plan(format!("Invalid value {raw:?} for {key}: {e}")))
+}
+
+fn parse_f64_expr(expr: &Expr, key: &str) -> Result<f64> {
+    let raw = parse_string_like_expr(expr)?;
+    raw.parse::<f64>()
+        .map_err(|e| DataFusionError::Plan(format!("Invalid value {raw:?} for {key}: {e}")))
+}
+
+fn parse_bloom_filter_columns_list(raw: &str) -> Result<Vec<Vec<String>>> {
+    let mut columns = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        columns.push(parse_bloom_filter_column_path(trimmed)?);
+    }
+    Ok(columns)
+}
+
+fn parse_bloom_filter_column_path(raw: &str) -> Result<Vec<String>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(DataFusionError::Plan(
+            "bloom_filter_columns contains an empty column path".to_string(),
+        ));
+    }
+    let parts = trimmed
+        .split('.')
+        .map(|segment| segment.trim())
+        .filter(|segment| !segment.is_empty())
+        .map(|segment| segment.to_string())
+        .collect::<Vec<_>>();
+    if parts.is_empty() {
+        return Err(DataFusionError::Plan(format!(
+            "Invalid bloom filter column path {raw:?}"
+        )));
+    }
+    Ok(parts)
 }
 
 #[cfg(test)]
@@ -375,5 +522,34 @@ mod tests {
             ParquetCompression::Gzip { level: 9 }
         );
         assert_eq!(parsed.parquet.dictionary_page_size_limit, 123);
+    }
+
+    #[test]
+    fn test_table_options_parses_row_group_and_bloom() {
+        let opts = parse_create_table_options(
+            "CREATE TABLE t (id INT) WITH (max_row_group_size = 42, bloom_filter_on_write = true, bloom_filter_columns = 'a.b, c')",
+        );
+        let parsed = JsonFusionTableOptions::from_create_table_options(&opts).unwrap();
+        assert_eq!(parsed.parquet.max_row_group_size, 42);
+        assert!(parsed.parquet.bloom_filter_on_write);
+        assert_eq!(parsed.parquet.bloom_filter_ndv, 42);
+        assert_eq!(
+            parsed.parquet.bloom_filter_columns,
+            vec![
+                vec!["a".to_string(), "b".to_string()],
+                vec!["c".to_string()]
+            ]
+        );
+    }
+
+    #[test]
+    fn test_table_options_parses_bloom_properties() {
+        let opts = parse_create_table_options(
+            "CREATE TABLE t (id INT) WITH (bloom_filter_on_write = true, bloom_filter_ndv = 123, bloom_filter_fpp = 0.1)",
+        );
+        let parsed = JsonFusionTableOptions::from_create_table_options(&opts).unwrap();
+        assert!(parsed.parquet.bloom_filter_on_write);
+        assert_eq!(parsed.parquet.bloom_filter_ndv, 123);
+        assert_eq!(parsed.parquet.bloom_filter_fpp, 0.1);
     }
 }

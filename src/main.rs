@@ -3,6 +3,7 @@ mod create_table_state;
 mod get_field_typed;
 mod get_field_typed_type_inference;
 mod json_display;
+mod jsonfusion_group_count_distinct_exec;
 mod jsonfusion_hints;
 mod jsonfusion_hooks;
 mod jsonfusion_parquet_leaf_projection;
@@ -63,7 +64,12 @@ struct Cli {
     /// Enable in-memory scan cache for Parquet leaf projections.
     ///
     /// Default is `true`.
-    #[arg(long, default_value_t = true, value_name = "BOOL")]
+    #[arg(
+        long,
+        default_value_t = true,
+        value_name = "BOOL",
+        action = clap::ArgAction::Set
+    )]
     scan_cache: bool,
 
     /// Maximum bytes for the in-memory scan cache (0 disables caching).
@@ -71,6 +77,17 @@ struct Cli {
     /// Default is `268435456` (256 MiB).
     #[arg(long, default_value_t = 256 * 1024 * 1024, value_name = "BYTES")]
     scan_cache_max_bytes: usize,
+
+    /// Enable the specialized `GROUP BY` + `count(distinct ...)` physical plan rewrite.
+    ///
+    /// Default is `true`.
+    #[arg(
+        long,
+        default_value_t = true,
+        value_name = "BOOL",
+        action = clap::ArgAction::Set
+    )]
+    group_count_distinct_pushdown: bool,
 }
 
 #[tokio::main]
@@ -83,6 +100,7 @@ async fn main() -> Result<(), std::io::Error> {
         port,
         scan_cache,
         scan_cache_max_bytes,
+        group_count_distinct_pushdown,
     } = Cli::parse();
     jsonfusion_parquet_leaf_projection::set_scan_cache_config(scan_cache, scan_cache_max_bytes);
 
@@ -124,18 +142,29 @@ async fn main() -> Result<(), std::io::Error> {
 
     // Create a SessionState using the config and runtime_env
     let mut physical_optimizer_rules = PhysicalOptimizer::default().rules;
-    let enforce_distribution_idx = physical_optimizer_rules
+    let filter_pushdown_idx = physical_optimizer_rules
         .iter()
-        .position(|rule| rule.name() == "EnforceDistribution")
+        .position(|rule| rule.name() == "FilterPushdown")
         .unwrap_or(physical_optimizer_rules.len());
     physical_optimizer_rules.insert(
-        enforce_distribution_idx,
+        filter_pushdown_idx,
         Arc::new(jsonfusion_physical_optimizer::JsonFusionPruneParquetSchemaRule::new()),
     );
     physical_optimizer_rules.insert(
-        enforce_distribution_idx + 1,
+        filter_pushdown_idx + 1,
         Arc::new(jsonfusion_physical_optimizer::JsonFusionValueCountsPushdownRule {}),
     );
+    if group_count_distinct_pushdown {
+        let combine_aggregate_insert_idx = physical_optimizer_rules
+            .iter()
+            .position(|rule| rule.name() == "CombinePartialFinalAggregate")
+            .map(|idx| idx + 1)
+            .unwrap_or(physical_optimizer_rules.len());
+        physical_optimizer_rules.insert(
+            combine_aggregate_insert_idx,
+            Arc::new(jsonfusion_physical_optimizer::JsonFusionGroupCountDistinctPushdownRule {}),
+        );
+    }
 
     let state = SessionStateBuilder::new()
         .with_config(config)
