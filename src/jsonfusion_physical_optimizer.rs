@@ -49,13 +49,13 @@ impl PhysicalOptimizerRule for JsonFusionPruneParquetSchemaRule {
             return Ok(plan);
         }
 
-        let mut exprs = Vec::new();
-        if !collect_physical_exprs(&plan, &mut exprs)? {
-            debug!("jsonfusion_prune_parquet_schema: skip (unsupported plan nodes)");
-            return Ok(plan);
-        }
-
-        let requirements = collect_jsonfusion_path_requirements(&exprs);
+        let requirements = match collect_jsonfusion_path_requirements(&plan)? {
+            Some(requirements) => requirements,
+            None => {
+                debug!("jsonfusion_prune_parquet_schema: skip (unsupported plan nodes)");
+                return Ok(plan);
+            }
+        };
         if requirements.is_empty() {
             debug!("jsonfusion_prune_parquet_schema: skip (no prunable paths)");
             return Ok(plan);
@@ -566,31 +566,214 @@ struct PathNode {
     children: HashMap<String, PathNode>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExprRole {
+    OutputProjection,
+    InternalProjection,
+    Filter,
+    Aggregate,
+    Sort,
+    Repartition,
+}
+
 fn collect_jsonfusion_path_requirements(
-    exprs: &[Arc<dyn PhysicalExpr>],
-) -> HashMap<String, ColumnRequirements> {
+    plan: &Arc<dyn ExecutionPlan>,
+) -> Result<Option<HashMap<String, ColumnRequirements>>> {
     let mut requirements = HashMap::<String, ColumnRequirements>::new();
-    for expr in exprs {
-        visit_physical_expr(expr, false, &mut requirements);
+    let mut seen_output_projection = false;
+
+    if !collect_jsonfusion_path_requirements_inner(
+        plan,
+        &mut seen_output_projection,
+        &mut requirements,
+    )? {
+        return Ok(None);
     }
-    requirements
-        .into_iter()
-        .filter(|(_, req)| !req.used_elsewhere && !req.full_column && !req.root.children.is_empty())
-        .collect()
+
+    Ok(Some(
+        requirements
+            .into_iter()
+            .filter(|(_, req)| {
+                !req.used_elsewhere && !req.full_column && !req.root.children.is_empty()
+            })
+            .collect(),
+    ))
+}
+
+fn collect_jsonfusion_path_requirements_inner(
+    plan: &Arc<dyn ExecutionPlan>,
+    seen_output_projection: &mut bool,
+    requirements: &mut HashMap<String, ColumnRequirements>,
+) -> Result<bool> {
+    if let Some(projection) = plan.as_any().downcast_ref::<ProjectionExec>() {
+        let role = if *seen_output_projection {
+            ExprRole::InternalProjection
+        } else {
+            *seen_output_projection = true;
+            ExprRole::OutputProjection
+        };
+
+        for expr in projection.expr() {
+            visit_physical_expr(&expr.expr, role, false, true, requirements);
+        }
+
+        return collect_children_jsonfusion_path_requirements(
+            plan,
+            seen_output_projection,
+            requirements,
+        );
+    }
+
+    if let Some(filter) = plan.as_any().downcast_ref::<FilterExec>() {
+        visit_physical_expr(
+            filter.predicate(),
+            ExprRole::Filter,
+            false,
+            true,
+            requirements,
+        );
+        return collect_children_jsonfusion_path_requirements(
+            plan,
+            seen_output_projection,
+            requirements,
+        );
+    }
+
+    if let Some(aggregate) = plan.as_any().downcast_ref::<AggregateExec>() {
+        for (expr, _) in aggregate.group_expr().expr() {
+            visit_physical_expr(expr, ExprRole::Aggregate, false, true, requirements);
+        }
+        for (expr, _) in aggregate.group_expr().null_expr() {
+            visit_physical_expr(expr, ExprRole::Aggregate, false, true, requirements);
+        }
+        for aggr in aggregate.aggr_expr() {
+            for expr in aggr.expressions() {
+                visit_physical_expr(&expr, ExprRole::Aggregate, false, true, requirements);
+            }
+            for sort_expr in aggr.order_bys() {
+                visit_physical_expr(
+                    &sort_expr.expr,
+                    ExprRole::Aggregate,
+                    false,
+                    true,
+                    requirements,
+                );
+            }
+        }
+        for filter_expr in aggregate.filter_expr().iter().flatten() {
+            visit_physical_expr(filter_expr, ExprRole::Aggregate, false, true, requirements);
+        }
+        return collect_children_jsonfusion_path_requirements(
+            plan,
+            seen_output_projection,
+            requirements,
+        );
+    }
+
+    if let Some(sort) = plan.as_any().downcast_ref::<SortExec>() {
+        for expr in sort.expr().iter().map(|expr| &expr.expr) {
+            visit_physical_expr(expr, ExprRole::Sort, false, true, requirements);
+        }
+        return collect_children_jsonfusion_path_requirements(
+            plan,
+            seen_output_projection,
+            requirements,
+        );
+    }
+
+    if let Some(merge) = plan.as_any().downcast_ref::<SortPreservingMergeExec>() {
+        for expr in merge.expr().iter().map(|expr| &expr.expr) {
+            visit_physical_expr(expr, ExprRole::Sort, false, true, requirements);
+        }
+        return collect_children_jsonfusion_path_requirements(
+            plan,
+            seen_output_projection,
+            requirements,
+        );
+    }
+
+    if let Some(repartition) = plan.as_any().downcast_ref::<RepartitionExec>() {
+        if let datafusion::physical_expr::Partitioning::Hash(exprs, _) = repartition.partitioning()
+        {
+            for expr in exprs {
+                visit_physical_expr(expr, ExprRole::Repartition, false, true, requirements);
+            }
+        }
+        return collect_children_jsonfusion_path_requirements(
+            plan,
+            seen_output_projection,
+            requirements,
+        );
+    }
+
+    if plan.as_any().is::<DataSourceExec>() {
+        return Ok(true);
+    }
+
+    // Safe pass-through nodes with no embedded expressions.
+    if matches!(
+        plan.name(),
+        "CoalescePartitionsExec"
+            | "CoalesceBatchesExec"
+            | "RepartitionExec"
+            | "SortPreservingRepartitionExec"
+            | "AggregateExec"
+            | "SortExec"
+            | "SortPreservingMergeExec"
+            | "ProjectionExec"
+            | "FilterExec"
+            | "OutputRequirementExec"
+            | "EmptyExec"
+    ) {
+        return collect_children_jsonfusion_path_requirements(
+            plan,
+            seen_output_projection,
+            requirements,
+        );
+    }
+
+    Ok(false)
+}
+
+fn collect_children_jsonfusion_path_requirements(
+    plan: &Arc<dyn ExecutionPlan>,
+    seen_output_projection: &mut bool,
+    requirements: &mut HashMap<String, ColumnRequirements>,
+) -> Result<bool> {
+    let mut ok = true;
+    for child in plan.children() {
+        ok &= collect_jsonfusion_path_requirements_inner(
+            child,
+            seen_output_projection,
+            requirements,
+        )?;
+    }
+    Ok(ok)
 }
 
 fn visit_physical_expr(
     expr: &Arc<dyn PhysicalExpr>,
+    role: ExprRole,
     inside_get_field_typed_input: bool,
+    is_root_expr: bool,
     requirements: &mut HashMap<String, ColumnRequirements>,
 ) {
     if let Some(column) = expr.as_any().downcast_ref::<Column>() {
-        if !inside_get_field_typed_input {
-            requirements
-                .entry(column.name().to_string())
-                .or_default()
-                .used_elsewhere = true;
+        if inside_get_field_typed_input {
+            return;
         }
+
+        // A bare column reference in an internal ProjectionExec is often just passing
+        // the column through for later `get_field_typed` calls. Don't treat that as
+        // a "full-column" dependency, otherwise we can never prune Parquet schemas.
+        if role == ExprRole::InternalProjection && is_root_expr {
+            return;
+        }
+
+        requirements
+            .entry(column.name().to_string())
+            .or_default()
+            .used_elsewhere = true;
         return;
     }
 
@@ -611,16 +794,22 @@ fn visit_physical_expr(
         }
 
         if let Some(input) = fun.args().first() {
-            visit_physical_expr(input, true, requirements);
+            visit_physical_expr(input, role, true, false, requirements);
         }
         for child in fun.args().iter().skip(1) {
-            visit_physical_expr(child, false, requirements);
+            visit_physical_expr(child, role, false, false, requirements);
         }
         return;
     }
 
     for child in expr.children() {
-        visit_physical_expr(child, inside_get_field_typed_input, requirements);
+        visit_physical_expr(
+            child,
+            role,
+            inside_get_field_typed_input,
+            false,
+            requirements,
+        );
     }
 }
 
@@ -671,97 +860,6 @@ fn collect_data_source_execs(plan: &Arc<dyn ExecutionPlan>, out: &mut Vec<Arc<dy
     for child in plan.children() {
         collect_data_source_execs(child, out);
     }
-}
-
-/// Collect physical expressions used by this plan.
-///
-/// Returns `Ok(true)` if the plan is composed solely of nodes we know how to
-/// analyze safely, `Ok(false)` otherwise.
-fn collect_physical_exprs(
-    plan: &Arc<dyn ExecutionPlan>,
-    out: &mut Vec<Arc<dyn PhysicalExpr>>,
-) -> Result<bool> {
-    if let Some(projection) = plan.as_any().downcast_ref::<ProjectionExec>() {
-        out.extend(projection.expr().iter().map(|expr| Arc::clone(&expr.expr)));
-        return collect_children_exprs(plan, out);
-    }
-
-    if let Some(filter) = plan.as_any().downcast_ref::<FilterExec>() {
-        out.push(Arc::clone(filter.predicate()));
-        return collect_children_exprs(plan, out);
-    }
-
-    if let Some(aggregate) = plan.as_any().downcast_ref::<AggregateExec>() {
-        for (expr, _) in aggregate.group_expr().expr() {
-            out.push(Arc::clone(expr));
-        }
-        for (expr, _) in aggregate.group_expr().null_expr() {
-            out.push(Arc::clone(expr));
-        }
-        for aggr in aggregate.aggr_expr() {
-            out.extend(aggr.expressions());
-            for sort_expr in aggr.order_bys() {
-                out.push(Arc::clone(&sort_expr.expr));
-            }
-        }
-        for filter_expr in aggregate.filter_expr().iter().flatten() {
-            out.push(Arc::clone(filter_expr));
-        }
-        return collect_children_exprs(plan, out);
-    }
-
-    if let Some(sort) = plan.as_any().downcast_ref::<SortExec>() {
-        out.extend(sort.expr().iter().map(|expr| Arc::clone(&expr.expr)));
-        return collect_children_exprs(plan, out);
-    }
-
-    if let Some(merge) = plan.as_any().downcast_ref::<SortPreservingMergeExec>() {
-        out.extend(merge.expr().iter().map(|expr| Arc::clone(&expr.expr)));
-        return collect_children_exprs(plan, out);
-    }
-
-    if let Some(repartition) = plan.as_any().downcast_ref::<RepartitionExec>() {
-        if let datafusion::physical_expr::Partitioning::Hash(exprs, _) = repartition.partitioning()
-        {
-            out.extend(exprs.iter().map(Arc::clone));
-        }
-        return collect_children_exprs(plan, out);
-    }
-
-    if plan.as_any().is::<DataSourceExec>() {
-        return Ok(true);
-    }
-
-    // Safe pass-through nodes with no embedded expressions.
-    if matches!(
-        plan.name(),
-        "CoalescePartitionsExec"
-            | "CoalesceBatchesExec"
-            | "RepartitionExec"
-            | "SortPreservingRepartitionExec"
-            | "AggregateExec"
-            | "SortExec"
-            | "SortPreservingMergeExec"
-            | "ProjectionExec"
-            | "FilterExec"
-            | "OutputRequirementExec"
-            | "EmptyExec"
-    ) {
-        return collect_children_exprs(plan, out);
-    }
-
-    Ok(false)
-}
-
-fn collect_children_exprs(
-    plan: &Arc<dyn ExecutionPlan>,
-    out: &mut Vec<Arc<dyn PhysicalExpr>>,
-) -> Result<bool> {
-    let mut ok = true;
-    for child in plan.children() {
-        ok &= collect_physical_exprs(child, out)?;
-    }
-    Ok(ok)
 }
 
 fn rewrite_plan_with_pruned_scan(
@@ -946,8 +1044,14 @@ mod tests {
     use std::collections::HashMap;
 
     use arrow_schema::{DataType, Field, Schema};
+    use datafusion::datasource::file_format::file_compression_type::FileCompressionType;
+    use datafusion::datasource::object_store::ObjectStoreUrl;
+    use datafusion::datasource::physical_plan::ParquetSource;
+    use datafusion::physical_plan::projection::ProjectionExpr;
+    use datafusion_common::Constraints;
 
     use super::*;
+    use crate::get_field_typed::get_field_typed_udf;
 
     fn jsonfusion_field(name: &str, data_type: DataType) -> FieldRef {
         let mut metadata = HashMap::new();
@@ -1056,5 +1160,143 @@ mod tests {
         assert_eq!(fields.len(), 1);
         assert_eq!(fields[0].name(), "subject");
         assert_eq!(fields[0].data_type(), variant.data_type());
+    }
+
+    fn get_field_typed_physical_expr(
+        input_schema: &SchemaRef,
+        root_column_name: &str,
+        root_column_idx: usize,
+        path: &str,
+    ) -> Arc<dyn PhysicalExpr> {
+        let udf = Arc::new(get_field_typed_udf());
+        let config_options = Arc::new(ConfigOptions::new());
+        let root = Arc::new(Column::new(root_column_name, root_column_idx));
+        let path = Arc::new(Literal::new(ScalarValue::Utf8(Some(path.to_string()))));
+        let typed_null = Arc::new(Literal::new(ScalarValue::Utf8(None)));
+
+        Arc::new(
+            ScalarFunctionExpr::try_new(
+                Arc::clone(&udf),
+                vec![root, path, typed_null],
+                input_schema.as_ref(),
+                config_options,
+            )
+            .expect("get_field_typed physical expr"),
+        )
+    }
+
+    fn test_scan(file_schema: SchemaRef) -> Arc<dyn ExecutionPlan> {
+        let table_schema = TableSchema::new(Arc::clone(&file_schema), vec![]);
+        let file_source = Arc::new(ParquetSource::default())
+            .with_statistics(datafusion_common::Statistics::new_unknown(
+                file_schema.as_ref(),
+            ))
+            .with_schema(table_schema.clone());
+        let file_scan = FileScanConfig {
+            object_store_url: ObjectStoreUrl::local_filesystem(),
+            table_schema,
+            file_groups: Vec::new(),
+            constraints: Constraints::default(),
+            projection_exprs: None,
+            limit: None,
+            output_ordering: Vec::new(),
+            file_compression_type: FileCompressionType::UNCOMPRESSED,
+            new_lines_in_values: false,
+            file_source,
+            batch_size: None,
+            expr_adapter_factory: None,
+        };
+        Arc::new(DataSourceExec::new(Arc::new(file_scan)))
+    }
+
+    #[test]
+    fn test_prune_paths_not_blocked_by_internal_projection_passthrough() -> Result<()> {
+        let file_schema = Arc::new(Schema::new(vec![Field::new(
+            "data",
+            DataType::Struct(
+                vec![
+                    Arc::new(Field::new("did", DataType::Utf8, true)),
+                    Arc::new(Field::new("kind", DataType::Utf8, true)),
+                ]
+                .into(),
+            ),
+            true,
+        )]));
+
+        let scan = test_scan(Arc::clone(&file_schema));
+        let internal_input_schema = scan.schema();
+        let internal = Arc::new(ProjectionExec::try_new(
+            vec![
+                ProjectionExpr {
+                    expr: get_field_typed_physical_expr(&internal_input_schema, "data", 0, "kind"),
+                    alias: "kind".to_string(),
+                },
+                ProjectionExpr {
+                    expr: Arc::new(Column::new("data", 0)),
+                    alias: "data".to_string(),
+                },
+            ],
+            scan,
+        )?);
+
+        let output_input_schema = internal.schema();
+        let output = Arc::new(ProjectionExec::try_new(
+            vec![ProjectionExpr {
+                expr: get_field_typed_physical_expr(&output_input_schema, "data", 1, "did"),
+                alias: "did".to_string(),
+            }],
+            internal,
+        )?);
+
+        let output: Arc<dyn ExecutionPlan> = output;
+        let requirements = collect_jsonfusion_path_requirements(&output)?
+            .expect("plan should be supported for requirements collection");
+        assert!(requirements.contains_key("data"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_prune_paths_blocked_when_column_is_output() -> Result<()> {
+        let file_schema = Arc::new(Schema::new(vec![Field::new(
+            "data",
+            DataType::Struct(
+                vec![
+                    Arc::new(Field::new("did", DataType::Utf8, true)),
+                    Arc::new(Field::new("kind", DataType::Utf8, true)),
+                ]
+                .into(),
+            ),
+            true,
+        )]));
+
+        let scan = test_scan(Arc::clone(&file_schema));
+        let internal = Arc::new(ProjectionExec::try_new(
+            vec![ProjectionExpr {
+                expr: Arc::new(Column::new("data", 0)),
+                alias: "data".to_string(),
+            }],
+            scan,
+        )?);
+
+        let output_input_schema = internal.schema();
+        let output = Arc::new(ProjectionExec::try_new(
+            vec![
+                ProjectionExpr {
+                    expr: Arc::new(Column::new("data", 0)),
+                    alias: "data_out".to_string(),
+                },
+                ProjectionExpr {
+                    expr: get_field_typed_physical_expr(&output_input_schema, "data", 0, "did"),
+                    alias: "did".to_string(),
+                },
+            ],
+            internal,
+        )?);
+
+        let output: Arc<dyn ExecutionPlan> = output;
+        let requirements = collect_jsonfusion_path_requirements(&output)?
+            .expect("plan should be supported for requirements collection");
+        assert!(requirements.is_empty());
+        Ok(())
     }
 }
