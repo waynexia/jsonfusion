@@ -38,7 +38,7 @@ use simd_json::prelude::*;
 use tracing::warn;
 
 use crate::get_field_typed::scalar_from_json_value;
-use crate::jsonfusion_hints::{
+use crate::table_hints::{
     JSONFUSION_HINTS_KEY, JSONFUSION_METADATA_KEY, JsonFusionPathHint, apply_hint_to_type,
     decode_jsonfusion_hints, specs_to_hints,
 };
@@ -2771,18 +2771,18 @@ mod tests {
 
     #[test]
     fn test_jsonfusion_hint_rejects_type_mismatch() -> Result<()> {
-        let hints = vec![crate::jsonfusion_hints::JsonFusionPathHintSpec {
+        let hints = vec![crate::table_hints::JsonFusionPathHintSpec {
             path: "email".to_string(),
             sql_type: "String".to_string(),
             nullable: false,
         }];
         let encoded =
-            crate::jsonfusion_hints::encode_jsonfusion_hints(&hints)?.expect("hints should encode");
+            crate::table_hints::encode_jsonfusion_hints(&hints)?.expect("hints should encode");
 
         let mut metadata = HashMap::new();
         metadata.insert("JSONFUSION".to_string(), "true".to_string());
         metadata.insert(
-            crate::jsonfusion_hints::JSONFUSION_HINTS_KEY.to_string(),
+            crate::table_hints::JSONFUSION_HINTS_KEY.to_string(),
             encoded,
         );
 
@@ -2804,18 +2804,18 @@ mod tests {
 
     #[test]
     fn test_jsonfusion_hint_writes_timestamp_microsecond() -> Result<()> {
-        let hints = vec![crate::jsonfusion_hints::JsonFusionPathHintSpec {
+        let hints = vec![crate::table_hints::JsonFusionPathHintSpec {
             path: "time_us".to_string(),
             sql_type: "TIMESTAMP(6)".to_string(),
             nullable: true,
         }];
         let encoded =
-            crate::jsonfusion_hints::encode_jsonfusion_hints(&hints)?.expect("hints should encode");
+            crate::table_hints::encode_jsonfusion_hints(&hints)?.expect("hints should encode");
 
         let mut metadata = HashMap::new();
         metadata.insert("JSONFUSION".to_string(), "true".to_string());
         metadata.insert(
-            crate::jsonfusion_hints::JSONFUSION_HINTS_KEY.to_string(),
+            crate::table_hints::JSONFUSION_HINTS_KEY.to_string(),
             encoded,
         );
 

@@ -4,7 +4,7 @@ use datafusion_expr::planner::{ExprPlanner, PlannerResult, RawFieldAccessExpr};
 use datafusion_expr::{Cast, Expr, GetFieldAccess};
 
 use crate::get_field_typed::get_field_typed;
-use crate::jsonfusion_hints::{JSONFUSION_HINTS_KEY, decode_jsonfusion_hints, specs_to_hints};
+use crate::table_hints::{JSONFUSION_HINTS_KEY, decode_jsonfusion_hints, specs_to_hints};
 
 /// Rewrites SQL field access (e.g. `data.a.b`) on JSONFusion columns into
 /// `get_field_typed(column, 'a.b')` calls so planning does not depend on the path

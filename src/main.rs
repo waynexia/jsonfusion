@@ -2,20 +2,20 @@ mod convert_writer;
 mod create_table_state;
 mod get_field_typed;
 mod get_field_typed_type_inference;
+mod group_count_distinct_exec;
 mod json_display;
-mod jsonfusion_group_count_distinct_exec;
-mod jsonfusion_hints;
-mod jsonfusion_hooks;
-mod jsonfusion_parquet_leaf_projection;
-mod jsonfusion_physical_optimizer;
-mod jsonfusion_value_counts_exec;
 mod logging;
 mod manifest;
+mod parquet_leaf_projection;
+mod pg_hooks;
+mod physical_optimizer;
 mod schema;
 mod sql_ast_rewriter;
+mod table_hints;
 mod table_options;
 mod table_provider;
 mod type_planner;
+mod value_counts_exec;
 
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -102,7 +102,7 @@ async fn main() -> Result<(), std::io::Error> {
         scan_cache_max_bytes,
         group_count_distinct_pushdown,
     } = Cli::parse();
-    jsonfusion_parquet_leaf_projection::set_scan_cache_config(scan_cache, scan_cache_max_bytes);
+    parquet_leaf_projection::set_scan_cache_config(scan_cache, scan_cache_max_bytes);
 
     // Create shared state for CREATE TABLE parsing (JSONFUSION type hints, table options, ...)
     let create_table_state: Arc<RwLock<create_table_state::JsonFusionCreateTableState>> = Arc::new(
@@ -148,11 +148,11 @@ async fn main() -> Result<(), std::io::Error> {
         .unwrap_or(physical_optimizer_rules.len());
     physical_optimizer_rules.insert(
         filter_pushdown_idx,
-        Arc::new(jsonfusion_physical_optimizer::JsonFusionPruneParquetSchemaRule::new()),
+        Arc::new(physical_optimizer::JsonFusionPruneParquetSchemaRule::new()),
     );
     physical_optimizer_rules.insert(
         filter_pushdown_idx + 1,
-        Arc::new(jsonfusion_physical_optimizer::JsonFusionValueCountsPushdownRule {}),
+        Arc::new(physical_optimizer::JsonFusionValueCountsPushdownRule {}),
     );
     if group_count_distinct_pushdown {
         let combine_aggregate_insert_idx = physical_optimizer_rules
@@ -162,7 +162,7 @@ async fn main() -> Result<(), std::io::Error> {
             .unwrap_or(physical_optimizer_rules.len());
         physical_optimizer_rules.insert(
             combine_aggregate_insert_idx,
-            Arc::new(jsonfusion_physical_optimizer::JsonFusionGroupCountDistinctPushdownRule {}),
+            Arc::new(physical_optimizer::JsonFusionGroupCountDistinctPushdownRule {}),
         );
     }
 
@@ -197,10 +197,10 @@ async fn main() -> Result<(), std::io::Error> {
     let server_options = ServerOptions::new().with_host(host).with_port(port);
 
     let hooks: Vec<Arc<dyn QueryHook>> = vec![
-        Arc::new(jsonfusion_hooks::JsonFusionCreateTableHook::new(
+        Arc::new(pg_hooks::JsonFusionCreateTableHook::new(
             create_table_state.clone(),
         )),
-        Arc::new(jsonfusion_hooks::JsonFusionBulkLoadHook::new()),
+        Arc::new(pg_hooks::JsonFusionBulkLoadHook::new()),
     ];
 
     serve_with_hooks(

@@ -23,7 +23,7 @@ use datafusion_expr::{
 };
 
 use crate::get_field_typed::get_field_typed;
-use crate::jsonfusion_hints::{
+use crate::table_hints::{
     JSONFUSION_HINTS_KEY, JSONFUSION_METADATA_KEY, JsonFusionPathHint, decode_jsonfusion_hints,
     specs_to_hints,
 };
@@ -1421,7 +1421,7 @@ mod tests {
 
     use super::GetFieldTypedTypeInferenceRule;
     use crate::get_field_typed::get_field_typed;
-    use crate::jsonfusion_hints::{
+    use crate::table_hints::{
         JSONFUSION_HINTS_KEY, JSONFUSION_METADATA_KEY, JsonFusionPathHintSpec,
         encode_jsonfusion_hints,
     };

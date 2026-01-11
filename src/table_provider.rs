@@ -30,10 +30,10 @@ use uuid::Uuid;
 
 use crate::convert_writer::ConvertWriterExec;
 use crate::create_table_state::JsonFusionCreateTableState;
-use crate::jsonfusion_hints::{
+use crate::manifest::{Manifest, ManifestUpdaterExec};
+use crate::table_hints::{
     JSONFUSION_HINTS_KEY, JSONFUSION_METADATA_KEY, apply_hint_to_type, encode_jsonfusion_hints,
 };
-use crate::manifest::{Manifest, ManifestUpdaterExec};
 use crate::table_options::JsonFusionTableOptions;
 
 #[derive(Debug)]

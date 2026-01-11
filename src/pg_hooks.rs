@@ -24,7 +24,7 @@ use tokio::io::AsyncBufReadExt;
 
 use crate::convert_writer::ConvertWriterExec;
 use crate::create_table_state::JsonFusionCreateTableState;
-use crate::jsonfusion_hints::parse_jsonfusion_type_modifiers;
+use crate::table_hints::parse_jsonfusion_type_modifiers;
 use crate::table_options::JsonFusionTableOptions;
 
 #[derive(Debug)]

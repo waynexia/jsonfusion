@@ -20,9 +20,9 @@ use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMerge
 use datafusion_common::ScalarValue;
 use tracing::{Level, debug};
 
-use crate::jsonfusion_group_count_distinct_exec::JsonFusionGroupCountDistinctExec;
-use crate::jsonfusion_parquet_leaf_projection::JsonFusionParquetLeafProjectionSource;
-use crate::jsonfusion_value_counts_exec::JsonFusionValueCountsExec;
+use crate::group_count_distinct_exec::JsonFusionGroupCountDistinctExec;
+use crate::parquet_leaf_projection::JsonFusionParquetLeafProjectionSource;
+use crate::value_counts_exec::JsonFusionValueCountsExec;
 
 #[derive(Debug, Default)]
 pub struct JsonFusionPruneParquetSchemaRule;

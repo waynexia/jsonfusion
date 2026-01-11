@@ -131,7 +131,7 @@ impl Default for ParquetWriterOptions {
             compression: ParquetCompression::Zstd { level: 6 },
             dictionary_enabled: None,
             dictionary_page_size_limit: 64 * 1024 * 1024,
-            max_row_group_size: 1024 * 1024,
+            max_row_group_size: 16 * 1024,
             bloom_filter_on_write: false,
             bloom_filter_columns: Vec::new(),
             bloom_filter_ndv: 1_000_000,

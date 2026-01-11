@@ -1,4 +1,4 @@
-use crate::jsonfusion_hints::JsonFusionColumnHints;
+use crate::table_hints::JsonFusionColumnHints;
 use crate::table_options::JsonFusionTableOptions;
 
 #[derive(Debug, Default)]
