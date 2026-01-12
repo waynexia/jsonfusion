@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -6,10 +7,23 @@ use arrow::array::{ArrayRef, LargeStringBuilder, StringBuilder, new_null_array};
 use arrow::datatypes::{DataType, Field, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
+use datafusion::catalog::Session;
 use datafusion::common::ParamValues;
 use datafusion::dataframe::DataFrameWriteOptions;
+use datafusion::datasource::{TableProvider, TableType};
+use datafusion::execution::TaskContext;
 use datafusion::logical_expr::LogicalPlan;
-use datafusion::prelude::SessionContext;
+use datafusion::physical_expr::EquivalenceProperties;
+use datafusion::physical_plan::execution_plan::{
+    Boundedness, EmissionType, EvaluationType, SchedulingType,
+};
+use datafusion::physical_plan::metrics::MetricsSet;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::{
+    DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
+    SendableRecordBatchStream,
+};
+use datafusion::prelude::{Expr, SessionContext};
 use datafusion::sql::sqlparser::ast::{
     CopyOption, CopySource, CopyTarget, CreateTableOptions, DataType as SqlDataType, Ident,
     ObjectName, Statement,
@@ -20,7 +34,7 @@ use datafusion_postgres::QueryHook;
 use datafusion_postgres::pgwire::api::ClientInfo;
 use datafusion_postgres::pgwire::api::results::{Response, Tag};
 use datafusion_postgres::pgwire::error::{PgWireError, PgWireResult};
-use tokio::io::AsyncBufReadExt;
+use tokio::io::{AsyncBufReadExt, AsyncRead};
 
 use crate::convert_writer::ConvertWriterExec;
 use crate::create_table_state::JsonFusionCreateTableState;
@@ -135,16 +149,19 @@ impl JsonFusionBulkLoadHook {
 
         validate_jsonfusion_column(json_field)?;
 
-        let batch_size = session_context.copied_config().batch_size();
-        let (batches, row_count) =
-            read_ndjson_batches(&spec.file_path, &schema, &json_column, batch_size).await?;
-
-        if batches.is_empty() {
+        if !copy_source_has_rows(&spec.file_path).await? {
             let tag = Tag::new("COPY").with_rows(0);
             return Ok(Some(Response::Execution(tag)));
         }
 
-        let dataframe = session_context.read_batches(batches)?;
+        let batch_size = session_context.copied_config().batch_size();
+        let source = Arc::new(NdjsonCopyTable::new(
+            spec.file_path.clone(),
+            schema.clone(),
+            json_column.clone(),
+            batch_size,
+        ));
+        let dataframe = session_context.read_table(source)?;
         let results = dataframe
             .write_table(
                 &table_ref.to_quoted_string(),
@@ -152,11 +169,6 @@ impl JsonFusionBulkLoadHook {
             )
             .await?;
         let rows_written = rows_written_from_batches(&results)?;
-        if rows_written != row_count {
-            return Err(DataFusionError::Execution(format!(
-                "COPY wrote {rows_written} rows, expected {row_count}"
-            )));
-        }
 
         let tag = Tag::new("COPY").with_rows(rows_written);
         Ok(Some(Response::Execution(tag)))
@@ -512,48 +524,267 @@ fn validate_jsonfusion_column(field: &Field) -> Result<()> {
     }
 }
 
-async fn read_ndjson_batches(
-    path: &Path,
-    schema: &SchemaRef,
-    json_column: &str,
-    batch_size: usize,
-) -> Result<(Vec<RecordBatch>, usize)> {
+type CopySourceReader = Box<dyn AsyncRead + Send + Unpin>;
+type CopySourceLines = tokio::io::Lines<tokio::io::BufReader<CopySourceReader>>;
+
+fn copy_source_is_gzip(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gz"))
+}
+
+async fn open_copy_source_reader(path: &Path) -> Result<CopySourceReader> {
     let file = tokio::fs::File::open(path).await.map_err(|e| {
         DataFusionError::Execution(format!(
             "Failed to open COPY source '{}': {e}",
             path.display()
         ))
     })?;
-    let mut lines = tokio::io::BufReader::new(file).lines();
 
-    let mut batches = Vec::new();
-    let mut buffer: Vec<String> = Vec::with_capacity(batch_size);
-    let mut total_rows = 0usize;
+    if copy_source_is_gzip(path) {
+        let file = tokio::io::BufReader::new(file);
+        let decoder = async_compression::tokio::bufread::GzipDecoder::new(file);
+        Ok(Box::new(decoder))
+    } else {
+        Ok(Box::new(file))
+    }
+}
 
+async fn open_copy_source_lines(path: &Path) -> Result<CopySourceLines> {
+    let reader = open_copy_source_reader(path).await?;
+    Ok(tokio::io::BufReader::new(reader).lines())
+}
+
+async fn copy_source_has_rows(path: &Path) -> Result<bool> {
+    let mut lines = open_copy_source_lines(path).await?;
     while let Some(line) = lines.next_line().await.map_err(|e| {
         DataFusionError::Execution(format!(
             "Failed to read COPY source '{}': {e}",
             path.display()
         ))
     })? {
-        if line.trim().is_empty() {
-            continue;
-        }
-        buffer.push(line);
-        if buffer.len() >= batch_size {
-            let batch = build_copy_batch(schema, json_column, std::mem::take(&mut buffer))?;
-            total_rows += batch.num_rows();
-            batches.push(batch);
+        if !line.trim().is_empty() {
+            return Ok(true);
         }
     }
 
-    if !buffer.is_empty() {
-        let batch = build_copy_batch(schema, json_column, buffer)?;
-        total_rows += batch.num_rows();
-        batches.push(batch);
+    Ok(false)
+}
+
+#[derive(Debug)]
+struct NdjsonCopyTable {
+    file_path: PathBuf,
+    schema: SchemaRef,
+    json_column: String,
+    batch_size: usize,
+}
+
+impl NdjsonCopyTable {
+    fn new(file_path: PathBuf, schema: SchemaRef, json_column: String, batch_size: usize) -> Self {
+        Self {
+            file_path,
+            schema,
+            json_column,
+            batch_size,
+        }
+    }
+}
+
+#[async_trait]
+impl TableProvider for NdjsonCopyTable {
+    fn as_any(&self) -> &dyn Any {
+        self
     }
 
-    Ok((batches, total_rows))
+    fn schema(&self) -> SchemaRef {
+        self.schema.clone()
+    }
+
+    fn table_type(&self) -> TableType {
+        TableType::Temporary
+    }
+
+    async fn scan(
+        &self,
+        _state: &dyn Session,
+        _projection: Option<&Vec<usize>>,
+        _filters: &[Expr],
+        _limit: Option<usize>,
+    ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+        Ok(Arc::new(NdjsonCopyExec::new(
+            self.schema.clone(),
+            self.file_path.clone(),
+            self.json_column.clone(),
+            self.batch_size,
+        )))
+    }
+}
+
+#[derive(Debug)]
+struct NdjsonCopyExec {
+    schema: SchemaRef,
+    file_path: PathBuf,
+    json_column: String,
+    batch_size: usize,
+    cache: PlanProperties,
+}
+
+impl NdjsonCopyExec {
+    fn new(schema: SchemaRef, file_path: PathBuf, json_column: String, batch_size: usize) -> Self {
+        let eq_properties = EquivalenceProperties::new(schema.clone());
+        let cache = PlanProperties::new(
+            eq_properties,
+            Partitioning::UnknownPartitioning(1),
+            EmissionType::Incremental,
+            Boundedness::Bounded,
+        )
+        .with_scheduling_type(SchedulingType::Cooperative)
+        .with_evaluation_type(EvaluationType::Eager);
+
+        Self {
+            schema,
+            file_path,
+            json_column,
+            batch_size,
+            cache,
+        }
+    }
+}
+
+impl DisplayAs for NdjsonCopyExec {
+    fn fmt_as(&self, t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match t {
+            DisplayFormatType::Default | DisplayFormatType::Verbose => write!(
+                f,
+                "NdjsonCopyExec(path={}, batch_size={})",
+                self.file_path.display(),
+                self.batch_size
+            ),
+            DisplayFormatType::TreeRender => write!(f, "NdjsonCopyExec"),
+        }
+    }
+}
+
+impl ExecutionPlan for NdjsonCopyExec {
+    fn name(&self) -> &str {
+        "NdjsonCopyExec"
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn properties(&self) -> &PlanProperties {
+        &self.cache
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        Vec::new()
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+        if !children.is_empty() {
+            return Err(DataFusionError::Internal(format!(
+                "NdjsonCopyExec expects no children, got {}",
+                children.len()
+            )));
+        }
+        Ok(self)
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        _context: Arc<TaskContext>,
+    ) -> datafusion::error::Result<SendableRecordBatchStream> {
+        if partition != 0 {
+            return Err(DataFusionError::Internal(
+                "NdjsonCopyExec can only be called on partition 0".to_string(),
+            ));
+        }
+
+        struct NdjsonCopyState {
+            file_path: PathBuf,
+            schema: SchemaRef,
+            json_column: String,
+            batch_size: usize,
+            lines: Option<CopySourceLines>,
+            done: bool,
+        }
+
+        let schema = self.schema.clone();
+        let state = NdjsonCopyState {
+            file_path: self.file_path.clone(),
+            schema: schema.clone(),
+            json_column: self.json_column.clone(),
+            batch_size: self.batch_size,
+            lines: None,
+            done: false,
+        };
+
+        let stream = futures::stream::unfold(state, |mut state| async move {
+            if state.done {
+                return None;
+            }
+
+            if state.lines.is_none() {
+                match open_copy_source_lines(&state.file_path).await {
+                    Ok(lines) => state.lines = Some(lines),
+                    Err(e) => {
+                        state.done = true;
+                        return Some((Err(e), state));
+                    }
+                };
+            }
+
+            let mut json_values: Vec<String> = Vec::with_capacity(state.batch_size);
+            while json_values.len() < state.batch_size {
+                let Some(lines) = state.lines.as_mut() else {
+                    state.done = true;
+                    break;
+                };
+
+                match lines.next_line().await {
+                    Ok(Some(line)) => {
+                        if line.trim().is_empty() {
+                            continue;
+                        }
+                        json_values.push(line);
+                    }
+                    Ok(None) => {
+                        state.done = true;
+                        break;
+                    }
+                    Err(e) => {
+                        state.done = true;
+                        return Some((
+                            Err(DataFusionError::Execution(format!(
+                                "Failed to read COPY source '{}': {e}",
+                                state.file_path.display()
+                            ))),
+                            state,
+                        ));
+                    }
+                }
+            }
+
+            if json_values.is_empty() {
+                return None;
+            }
+
+            let batch = build_copy_batch(&state.schema, &state.json_column, json_values);
+            Some((batch, state))
+        });
+
+        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
+    }
+
+    fn metrics(&self) -> Option<MetricsSet> {
+        None
+    }
 }
 
 fn build_copy_batch(
@@ -624,6 +855,8 @@ mod tests {
 
     use arrow::datatypes::{DataType, Field, Schema};
     use datafusion::sql::sqlparser::ast::Ident;
+    use futures::StreamExt;
+    use tokio::io::AsyncWriteExt;
 
     use super::*;
 
@@ -666,5 +899,80 @@ mod tests {
         let options = vec![CopyOption::Format(Ident::new("csv"))];
         let result = validate_copy_format(&options);
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_ndjson_copy_exec_streams_batches_and_skips_empty_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("input.ndjson");
+
+        tokio::fs::write(&path, "\n{\"a\":1}\n   \n{\"b\":2}\n{\"c\":3}\n".as_bytes())
+            .await
+            .unwrap();
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("data", DataType::Utf8, true),
+        ]));
+
+        let exec = NdjsonCopyExec::new(schema.clone(), path, "data".to_string(), 2);
+        let task_context = Arc::new(datafusion::execution::TaskContext::default());
+        let mut stream = exec.execute(0, task_context).unwrap();
+
+        let batch1 = stream.next().await.unwrap().unwrap();
+        assert_eq!(batch1.num_rows(), 2);
+        let values = batch1
+            .column(1)
+            .as_any()
+            .downcast_ref::<arrow::array::StringArray>()
+            .unwrap();
+        assert_eq!(values.value(0), "{\"a\":1}");
+        assert_eq!(values.value(1), "{\"b\":2}");
+
+        let batch2 = stream.next().await.unwrap().unwrap();
+        assert_eq!(batch2.num_rows(), 1);
+        let values = batch2
+            .column(1)
+            .as_any()
+            .downcast_ref::<arrow::array::StringArray>()
+            .unwrap();
+        assert_eq!(values.value(0), "{\"c\":3}");
+
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_ndjson_copy_exec_reads_gzip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("input.json.gz");
+
+        let file = tokio::fs::File::create(&path).await.unwrap();
+        let mut encoder = async_compression::tokio::write::GzipEncoder::new(file);
+        encoder
+            .write_all(b"\n{\"a\":1}\n{\"b\":2}\n".as_slice())
+            .await
+            .unwrap();
+        encoder.shutdown().await.unwrap();
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("data", DataType::Utf8, true),
+        ]));
+
+        let exec = NdjsonCopyExec::new(schema.clone(), path, "data".to_string(), 10);
+        let task_context = Arc::new(datafusion::execution::TaskContext::default());
+        let mut stream = exec.execute(0, task_context).unwrap();
+
+        let batch = stream.next().await.unwrap().unwrap();
+        assert_eq!(batch.num_rows(), 2);
+        let values = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<arrow::array::StringArray>()
+            .unwrap();
+        assert_eq!(values.value(0), "{\"a\":1}");
+        assert_eq!(values.value(1), "{\"b\":2}");
+
+        assert!(stream.next().await.is_none());
     }
 }

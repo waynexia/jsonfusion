@@ -62,13 +62,14 @@ impl ManifestInner {
         manifest_lists.sort_unstable();
 
         let next_manifest_id = manifest_lists
-            .last()
-            .and_then(|path| {
-                path.file_name()
+            .iter()
+            .filter_map(|path| {
+                path.file_stem()
                     .and_then(|name| name.to_str())
                     .and_then(|name| name.parse::<u64>().ok())
                     .map(|id| id + 1)
             })
+            .max()
             .unwrap_or(0);
 
         let mut table_options = JsonFusionTableOptions::default();
@@ -477,5 +478,49 @@ mod tests {
         let reloaded = Manifest::create_or_load(table_dir).await.unwrap();
         let actual = reloaded.get_table_options().await;
         assert_eq!(actual, expected);
+    }
+
+    #[tokio::test]
+    async fn test_manifest_next_manifest_id_advances_on_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let table_dir = dir.path().join("t");
+        let manifest_dir = table_dir.join("manifest");
+
+        let manifest = Manifest::create_or_load(table_dir.clone()).await.unwrap();
+        manifest
+            .set_table_options(JsonFusionTableOptions::default())
+            .await
+            .unwrap();
+        manifest
+            .set_table_options(JsonFusionTableOptions::default())
+            .await
+            .unwrap();
+
+        let mut entries = tokio::fs::read_dir(&manifest_dir).await.unwrap();
+        let mut names = Vec::new();
+        while let Some(entry) = entries.next_entry().await.unwrap() {
+            names.push(entry.file_name().to_string_lossy().to_string());
+        }
+        names.sort();
+        assert_eq!(names, vec!["0000000000.json", "0000000001.json"]);
+
+        drop(manifest);
+
+        let reloaded = Manifest::create_or_load(table_dir).await.unwrap();
+        reloaded
+            .set_table_options(JsonFusionTableOptions::default())
+            .await
+            .unwrap();
+
+        let mut entries = tokio::fs::read_dir(&manifest_dir).await.unwrap();
+        let mut names = Vec::new();
+        while let Some(entry) = entries.next_entry().await.unwrap() {
+            names.push(entry.file_name().to_string_lossy().to_string());
+        }
+        names.sort();
+        assert_eq!(
+            names,
+            vec!["0000000000.json", "0000000001.json", "0000000002.json"]
+        );
     }
 }

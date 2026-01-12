@@ -2207,6 +2207,7 @@ dependencies = [
  "anyhow",
  "arrow",
  "arrow-schema",
+ "async-compression",
  "async-trait",
  "bytes",
  "clap",

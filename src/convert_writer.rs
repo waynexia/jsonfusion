@@ -4,6 +4,7 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::fmt;
 use std::fmt::Debug;
+use std::path::Path;
 use std::sync::{Arc, RwLock};
 
 use arrow::array::builder::make_builder;
@@ -15,6 +16,8 @@ use arrow::array::{
     UInt16Builder, UInt32Builder, UInt64Array, UInt64Builder, new_null_array,
 };
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use arrow::ipc::reader::StreamReader;
+use arrow::ipc::writer::StreamWriter;
 use datafusion::execution::TaskContext;
 use datafusion::physical_expr::{Distribution, EquivalenceProperties};
 use datafusion::physical_expr_common::sort_expr::{LexRequirement, OrderingRequirements};
@@ -35,6 +38,7 @@ use parquet::variant::{
 };
 use simd_json::OwnedValue;
 use simd_json::prelude::*;
+use tempfile::TempDir;
 use tracing::warn;
 
 use crate::get_field_typed::scalar_from_json_value;
@@ -594,85 +598,232 @@ impl ConvertWriterExec {
         output_path: &std::path::Path,
     ) -> Result<u64> {
         let mut total_rows = 0u64;
-        let mut processed_batches = Vec::new();
-        let mut unified_schema: Option<SchemaRef> = None;
 
-        // First pass: collect and process all batches to determine unified schema
-        while let Some(batch_result) = data.next().await {
+        let Some(first_batch_result) = data.next().await else {
+            return Ok(0);
+        };
+        let first_batch = first_batch_result?;
+        total_rows += first_batch.num_rows() as u64;
+
+        let processed_first = if self.expand_json {
+            Self::process_json_columns(&first_batch, json_columns, json_hints)?
+        } else {
+            first_batch
+        };
+
+        // Fast path: a single input batch can be written directly without buffering.
+        let Some(second_batch_result) = data.next().await else {
+            let final_schema = processed_first.schema();
+            Self::write_parquet_batches(
+                output_path,
+                &final_schema,
+                std::iter::once(processed_first),
+                &self.writer_properties,
+            )?;
+
+            if let Ok(mut expanded_lock) = self.expanded_schema.write() {
+                *expanded_lock = Some(final_schema);
+            }
+
+            return Ok(total_rows);
+        };
+
+        // Multi-batch path: JSON schema can evolve across batches. Spill the processed
+        // batches to Arrow IPC streams on disk while tracking the unified schema, then
+        // stream them back into a single Parquet file once the final schema is known.
+        #[derive(Debug)]
+        struct SpillSegment {
+            path: std::path::PathBuf,
+        }
+
+        let output_dir = output_path.parent().unwrap_or_else(|| Path::new("."));
+        let spill_dir = tempfile::Builder::new()
+            .prefix("jsonfusion-write-spill-")
+            .tempdir_in(output_dir)
+            .map_err(|e| {
+                datafusion_common::DataFusionError::Execution(format!(
+                    "Failed to create spill directory in '{}': {e}",
+                    output_dir.display()
+                ))
+            })?;
+
+        let mut segments: Vec<SpillSegment> = Vec::new();
+        let mut segment_index = 0usize;
+
+        let mut unified_schema = processed_first.schema();
+        let mut current_schema = unified_schema.clone();
+        let (mut spill_writer, mut current_segment_path) =
+            Self::open_spill_writer(&spill_dir, segment_index, &current_schema)?;
+        segments.push(SpillSegment {
+            path: current_segment_path.clone(),
+        });
+        segment_index += 1;
+
+        let first_conformed = Self::conform_batch_to_schema(&processed_first, &current_schema)?;
+        Self::write_spill_batch(&mut spill_writer, &first_conformed)?;
+
+        let mut next_batch = Some(second_batch_result);
+        while let Some(batch_result) = next_batch {
             let batch = batch_result?;
             total_rows += batch.num_rows() as u64;
 
-            // Process JSON columns if any
             let processed_batch = if self.expand_json {
                 Self::process_json_columns(&batch, json_columns, json_hints)?
             } else {
-                batch.clone()
+                batch
             };
 
-            // Update unified schema - merge schemas from all processed batches
-            match &unified_schema {
-                None => {
-                    // First batch sets the initial schema
-                    unified_schema = Some(processed_batch.schema());
-                }
-                Some(existing_schema) => {
-                    // Merge schemas from multiple batches
-                    let merged_schema =
-                        Self::merge_schemas(existing_schema, &processed_batch.schema())?;
-                    unified_schema = Some(merged_schema);
-                }
+            let merged_schema = Self::merge_schemas(&unified_schema, &processed_batch.schema())?;
+            if merged_schema != unified_schema {
+                unified_schema = merged_schema;
+                current_schema = unified_schema.clone();
+
+                Self::finish_spill_writer(&mut spill_writer)?;
+                (spill_writer, current_segment_path) =
+                    Self::open_spill_writer(&spill_dir, segment_index, &current_schema)?;
+                segments.push(SpillSegment {
+                    path: current_segment_path.clone(),
+                });
+                segment_index += 1;
             }
 
-            processed_batches.push(processed_batch);
+            let conformed = Self::conform_batch_to_schema(&processed_batch, &current_schema)?;
+            Self::write_spill_batch(&mut spill_writer, &conformed)?;
+
+            next_batch = data.next().await;
         }
 
-        // If no data was processed, return early
-        if processed_batches.is_empty() {
-            return Ok(0);
+        Self::finish_spill_writer(&mut spill_writer)?;
+
+        let final_schema = unified_schema;
+        let parquet_file = std::fs::File::create(output_path).map_err(|e| {
+            datafusion_common::DataFusionError::Execution(format!(
+                "Failed to create output file: {e}"
+            ))
+        })?;
+
+        let mut parquet_writer = ArrowWriter::try_new(
+            parquet_file,
+            final_schema.clone(),
+            Some(self.writer_properties.clone()),
+        )
+        .map_err(datafusion_common::DataFusionError::from)?;
+
+        for segment in segments {
+            let spill_file = std::fs::File::open(&segment.path).map_err(|e| {
+                datafusion_common::DataFusionError::Execution(format!(
+                    "Failed to open spill file '{}': {e}",
+                    segment.path.display()
+                ))
+            })?;
+            let reader = StreamReader::try_new_buffered(spill_file, None).map_err(|e| {
+                datafusion_common::DataFusionError::Execution(format!(
+                    "Failed to read spill file '{}': {e}",
+                    segment.path.display()
+                ))
+            })?;
+
+            for batch_result in reader {
+                let batch = batch_result.map_err(|e| {
+                    datafusion_common::DataFusionError::Execution(format!(
+                        "Failed to decode spill batch from '{}': {e}",
+                        segment.path.display()
+                    ))
+                })?;
+                let conformed = Self::conform_batch_to_schema(&batch, &final_schema)?;
+                parquet_writer
+                    .write(&conformed)
+                    .map_err(datafusion_common::DataFusionError::from)?;
+            }
         }
 
-        let final_schema = unified_schema
-            .clone()
-            .expect("Schema should be set if we have batches");
+        parquet_writer
+            .close()
+            .map_err(datafusion_common::DataFusionError::from)?;
 
-        // Create the output file
+        if let Ok(mut expanded_lock) = self.expanded_schema.write() {
+            *expanded_lock = Some(final_schema.clone());
+        }
+
+        Ok(total_rows)
+    }
+
+    fn open_spill_writer(
+        spill_dir: &TempDir,
+        segment_index: usize,
+        schema: &SchemaRef,
+    ) -> Result<(
+        StreamWriter<std::io::BufWriter<std::fs::File>>,
+        std::path::PathBuf,
+    )> {
+        let path = spill_dir
+            .path()
+            .join(format!("spill_{segment_index:06}.arrow"));
+        let file = std::fs::File::create(&path).map_err(|e| {
+            datafusion_common::DataFusionError::Execution(format!(
+                "Failed to create spill file '{}': {e}",
+                path.display()
+            ))
+        })?;
+        let writer = StreamWriter::try_new_buffered(file, schema.as_ref()).map_err(|e| {
+            datafusion_common::DataFusionError::Execution(format!(
+                "Failed to create Arrow IPC spill writer '{}': {e}",
+                path.display()
+            ))
+        })?;
+        Ok((writer, path))
+    }
+
+    fn write_spill_batch(
+        writer: &mut StreamWriter<std::io::BufWriter<std::fs::File>>,
+        batch: &RecordBatch,
+    ) -> Result<()> {
+        writer.write(batch).map_err(|e| {
+            datafusion_common::DataFusionError::Execution(format!(
+                "Failed to write Arrow IPC spill batch: {e}"
+            ))
+        })
+    }
+
+    fn finish_spill_writer(
+        writer: &mut StreamWriter<std::io::BufWriter<std::fs::File>>,
+    ) -> Result<()> {
+        writer.finish().map_err(|e| {
+            datafusion_common::DataFusionError::Execution(format!(
+                "Failed to finalize Arrow IPC spill stream: {e}"
+            ))
+        })
+    }
+
+    fn write_parquet_batches<I>(
+        output_path: &std::path::Path,
+        schema: &SchemaRef,
+        batches: I,
+        writer_properties: &WriterProperties,
+    ) -> Result<()>
+    where
+        I: IntoIterator<Item = RecordBatch>,
+    {
         let file = std::fs::File::create(output_path).map_err(|e| {
             datafusion_common::DataFusionError::Execution(format!(
                 "Failed to create output file: {e}"
             ))
         })?;
 
-        // Create Parquet writer with the unified expanded schema
-        let mut writer = ArrowWriter::try_new(
-            file,
-            final_schema.clone(),
-            Some(self.writer_properties.clone()),
-        )
-        .map_err(datafusion_common::DataFusionError::from)?;
+        let mut writer =
+            ArrowWriter::try_new(file, schema.clone(), Some(writer_properties.clone()))
+                .map_err(datafusion_common::DataFusionError::from)?;
 
-        // Second pass: write all processed batches
-        for processed_batch in processed_batches {
-            // Ensure batch conforms to unified schema (pad missing columns with nulls if needed)
-            let conforming_batch = Self::conform_batch_to_schema(&processed_batch, &final_schema)?;
-
+        for batch in batches {
             writer
-                .write(&conforming_batch)
+                .write(&batch)
                 .map_err(datafusion_common::DataFusionError::from)?;
         }
 
-        // Finalize the Parquet file
         writer
             .close()
             .map_err(datafusion_common::DataFusionError::from)?;
-
-        // Store the final expanded schema for ManifestUpdaterExec
-        if let Some(final_schema) = unified_schema.as_ref()
-            && let Ok(mut expanded_lock) = self.expanded_schema.write()
-        {
-            *expanded_lock = Some(final_schema.clone());
-        }
-
-        Ok(total_rows)
+        Ok(())
     }
 
     /// Convert a struct array to match a target struct data type
@@ -957,6 +1108,8 @@ pub struct JsonColumnProcessor {
     field_schemas: HashMap<String, DataType>,
     /// Parsed JSON values indexed by row position (None for parse errors/nulls)
     parsed_values: Vec<Option<simd_json::OwnedValue>>,
+    /// Scratch buffer reused for simd-json in-place parsing
+    scratch: Vec<u8>,
     /// Original column name for reference
     column_name: String,
     /// Row count for validation
@@ -971,6 +1124,7 @@ impl JsonColumnProcessor {
         Self {
             field_schemas: HashMap::new(),
             parsed_values: vec![None; row_count],
+            scratch: Vec::new(),
             column_name,
             row_count,
             type_hints,
@@ -993,9 +1147,10 @@ impl JsonColumnProcessor {
             return Ok(());
         }
 
-        // Parse JSON once
-        let mut json_bytes = json_str.as_bytes().to_vec();
-        match simd_json::from_slice::<OwnedValue>(&mut json_bytes) {
+        // Parse JSON once, reusing a scratch buffer (simd-json parses in-place)
+        self.scratch.clear();
+        self.scratch.extend_from_slice(json_str.as_bytes());
+        match simd_json::from_slice::<OwnedValue>(&mut self.scratch) {
             Ok(owned_value) => {
                 self.validate_expected_types(&owned_value)?;
                 // Use parsed value for schema inference - handle like infer_from_json_string does
