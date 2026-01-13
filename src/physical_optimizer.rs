@@ -49,17 +49,31 @@ impl PhysicalOptimizerRule for JsonFusionPruneParquetSchemaRule {
             return Ok(plan);
         }
 
-        let requirements = match collect_jsonfusion_path_requirements(&plan)? {
+        let requirements = match collect_jsonfusion_path_requirements_all(&plan)? {
             Some(requirements) => requirements,
             None => {
                 debug!("jsonfusion_prune_parquet_schema: skip (unsupported plan nodes)");
                 return Ok(plan);
             }
         };
-        if requirements.is_empty() {
-            debug!("jsonfusion_prune_parquet_schema: skip (no prunable paths)");
+
+        let has_jsonfusion_paths = requirements
+            .values()
+            .any(|req| !req.root.children.is_empty());
+        if !has_jsonfusion_paths {
+            debug!("jsonfusion_prune_parquet_schema: skip (no jsonfusion paths)");
             return Ok(plan);
         }
+
+        // Prune file schemas only when the full JSONFUSION column isn't required elsewhere.
+        // Even if schema pruning isn't possible, we still swap to the JSONFusion parquet
+        // source so get_field_typed predicates can be pushed down for pruning.
+        let requirements = requirements
+            .into_iter()
+            .filter(|(_, req)| {
+                !req.used_elsewhere && !req.full_column && !req.root.children.is_empty()
+            })
+            .collect::<HashMap<_, _>>();
 
         let requirements = data_source_execs
             .first()
@@ -576,7 +590,7 @@ enum ExprRole {
     Repartition,
 }
 
-fn collect_jsonfusion_path_requirements(
+fn collect_jsonfusion_path_requirements_all(
     plan: &Arc<dyn ExecutionPlan>,
 ) -> Result<Option<HashMap<String, ColumnRequirements>>> {
     let mut requirements = HashMap::<String, ColumnRequirements>::new();
@@ -589,6 +603,17 @@ fn collect_jsonfusion_path_requirements(
     )? {
         return Ok(None);
     }
+
+    Ok(Some(requirements))
+}
+
+#[cfg(test)]
+fn collect_jsonfusion_path_requirements(
+    plan: &Arc<dyn ExecutionPlan>,
+) -> Result<Option<HashMap<String, ColumnRequirements>>> {
+    let Some(requirements) = collect_jsonfusion_path_requirements_all(plan)? else {
+        return Ok(None);
+    };
 
     Ok(Some(
         requirements
@@ -715,6 +740,8 @@ fn collect_jsonfusion_path_requirements_inner(
         plan.name(),
         "CoalescePartitionsExec"
             | "CoalesceBatchesExec"
+            | "GlobalLimitExec"
+            | "LocalLimitExec"
             | "RepartitionExec"
             | "SortPreservingRepartitionExec"
             | "AggregateExec"

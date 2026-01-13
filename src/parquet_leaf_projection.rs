@@ -5,12 +5,19 @@ use std::fmt::{self, Formatter};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
-use arrow::array::{ArrayRef, BooleanArray, StringArray, UInt64Array};
+use arrow::array::{
+    ArrayRef, BooleanArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
+    Int64Array, StringArray, TimestampMicrosecondArray, TimestampMillisecondArray,
+    TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array,
+    UInt64Array,
+};
 use arrow::record_batch::{RecordBatch, RecordBatchOptions};
-use arrow_schema::{DataType, Field, FieldRef, Schema, SchemaRef};
+use arrow_schema::{DataType, Field, FieldRef, Schema, SchemaRef, TimeUnit};
 use datafusion::common::config::ConfigOptions;
 use datafusion::datasource::listing::{FileRange, PartitionedFile};
-use datafusion::datasource::physical_plan::parquet::DefaultParquetFileReaderFactory;
+use datafusion::datasource::physical_plan::parquet::{
+    DefaultParquetFileReaderFactory, ParquetAccessPlan,
+};
 use datafusion::datasource::physical_plan::{
     FileGroup, FileOpenFuture, FileOpener, FileScanConfig, FileSource, ParquetFileReaderFactory,
     ParquetSource,
@@ -19,19 +26,23 @@ use datafusion::datasource::schema_adapter::{DefaultSchemaAdapterFactory, Schema
 use datafusion::datasource::table_schema::TableSchema;
 use datafusion::physical_expr::expressions::{Column, Literal};
 use datafusion::physical_expr::utils::reassign_expr_columns;
-use datafusion::physical_expr::{LexOrdering, ScalarFunctionExpr, conjunction};
+use datafusion::physical_expr::{LexOrdering, ScalarFunctionExpr, conjunction, split_conjunction};
 use datafusion::physical_plan::filter::batch_filter;
 use datafusion::physical_plan::filter_pushdown::{FilterPushdownPropagation, PushedDown};
 use datafusion::physical_plan::metrics::{Count, ExecutionPlanMetricsSet};
 use datafusion_common::{DataFusionError, Result, ScalarValue, Statistics};
-use datafusion_pruning::build_pruning_predicate;
+use datafusion_pruning::{PruningPredicate, build_pruning_predicate};
 use futures::TryStreamExt;
 use futures::stream::{BoxStream, StreamExt};
 use object_store::ObjectStore;
 use parquet::arrow::ProjectionMask;
-use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
+use parquet::arrow::arrow_reader::{
+    ArrowReaderMetadata, ArrowReaderOptions, RowSelection, RowSelector,
+};
 use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
 use parquet::bloom_filter::Sbbf;
+use parquet::file::page_index::column_index::ColumnIndexMetaData;
+use parquet::file::page_index::offset_index::PageLocation;
 use parquet::schema::types::SchemaDescriptor;
 use tokio::sync::OnceCell;
 
@@ -270,6 +281,63 @@ impl futures::Stream for ScanCacheStream {
     }
 }
 
+struct TakeRowsStream {
+    inner: BoxStream<'static, Result<RecordBatch>>,
+    remaining: usize,
+    finished: bool,
+}
+
+impl TakeRowsStream {
+    fn new(inner: BoxStream<'static, Result<RecordBatch>>, limit: usize) -> Self {
+        Self {
+            inner,
+            remaining: limit,
+            finished: false,
+        }
+    }
+}
+
+impl futures::Stream for TakeRowsStream {
+    type Item = Result<RecordBatch>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        if self.finished || self.remaining == 0 {
+            self.finished = true;
+            return std::task::Poll::Ready(None);
+        }
+
+        match self.inner.as_mut().poll_next(cx) {
+            std::task::Poll::Ready(Some(Ok(batch))) => {
+                let rows = batch.num_rows();
+                if rows <= self.remaining {
+                    self.remaining -= rows;
+                    if self.remaining == 0 {
+                        self.finished = true;
+                    }
+                    std::task::Poll::Ready(Some(Ok(batch)))
+                } else {
+                    let sliced = batch.slice(0, self.remaining);
+                    self.remaining = 0;
+                    self.finished = true;
+                    std::task::Poll::Ready(Some(Ok(sliced)))
+                }
+            }
+            std::task::Poll::Ready(Some(Err(err))) => {
+                self.finished = true;
+                std::task::Poll::Ready(Some(Err(err)))
+            }
+            std::task::Poll::Ready(None) => {
+                self.finished = true;
+                std::task::Poll::Ready(None)
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+}
+
 async fn parquet_metadata_for_reader(
     reader: &mut Box<dyn parquet::arrow::async_reader::AsyncFileReader>,
     key: ParquetMetadataCacheKey,
@@ -311,6 +379,7 @@ pub struct JsonFusionParquetLeafProjectionSource {
     predicate_display: Option<String>,
     enable_row_group_stats_pruning: bool,
     enable_bloom_filter: bool,
+    enable_page_index: bool,
 }
 
 impl JsonFusionParquetLeafProjectionSource {
@@ -327,6 +396,7 @@ impl JsonFusionParquetLeafProjectionSource {
             predicate,
             enable_row_group_stats_pruning: source.table_parquet_options().global.pruning,
             enable_bloom_filter: source.table_parquet_options().global.bloom_filter_on_read,
+            enable_page_index: source.table_parquet_options().global.enable_page_index,
         }
     }
 
@@ -369,6 +439,7 @@ impl FileSource for JsonFusionParquetLeafProjectionSource {
             predicate_display: self.predicate_display.clone(),
             enable_row_group_stats_pruning: self.enable_row_group_stats_pruning,
             enable_bloom_filter: self.enable_bloom_filter,
+            enable_page_index: self.enable_page_index,
             metrics: self.metrics.clone(),
         })
     }
@@ -590,6 +661,7 @@ struct JsonFusionParquetLeafProjectionOpener {
     predicate_display: Option<String>,
     enable_row_group_stats_pruning: bool,
     enable_bloom_filter: bool,
+    enable_page_index: bool,
     metrics: ExecutionPlanMetricsSet,
 }
 
@@ -605,6 +677,7 @@ impl FileOpener for JsonFusionParquetLeafProjectionOpener {
         let predicate = self.predicate.clone();
         let enable_row_group_stats_pruning = self.enable_row_group_stats_pruning;
         let enable_bloom_filter = self.enable_bloom_filter;
+        let enable_page_index = self.enable_page_index;
         let metrics = self.metrics.clone();
         let file_range = partitioned_file.range.clone();
         let output_projection = projection.iter().copied().collect::<Vec<_>>();
@@ -699,11 +772,40 @@ impl FileOpener for JsonFusionParquetLeafProjectionOpener {
                     &metrics,
                 )?;
 
-            let options = ArrowReaderOptions::new().with_page_index(false);
             let mut async_reader = async_reader;
-            let metadata =
-                parquet_metadata_for_reader(&mut async_reader, parquet_metadata_key, options)
-                    .await?;
+            let base_options = ArrowReaderOptions::new().with_page_index(false);
+            let mut metadata = parquet_metadata_for_reader(
+                &mut async_reader,
+                parquet_metadata_key.clone(),
+                base_options,
+            )
+            .await?;
+
+            let mut page_pruning_predicates = Vec::new();
+            if enable_page_index && let Some(predicate) = predicate.as_ref() {
+                page_pruning_predicates = build_page_pruning_predicates(
+                    metadata.parquet_schema(),
+                    &logical_file_schema,
+                    predicate,
+                )?;
+
+                let has_page_index = metadata.metadata().column_index().is_some()
+                    && metadata.metadata().offset_index().is_some();
+                if !page_pruning_predicates.is_empty() && !has_page_index {
+                    let mut page_key = parquet_metadata_key.clone();
+                    page_key.page_index = true;
+                    let page_options = ArrowReaderOptions::new().with_page_index(true);
+                    metadata =
+                        parquet_metadata_for_reader(&mut async_reader, page_key, page_options)
+                            .await?;
+                }
+
+                if metadata.metadata().column_index().is_none()
+                    || metadata.metadata().offset_index().is_none()
+                {
+                    page_pruning_predicates.clear();
+                }
+            }
 
             let mut row_groups = if let Some(range) = file_range.as_ref() {
                 row_groups_for_range(metadata.metadata().as_ref(), range)
@@ -740,7 +842,32 @@ impl FileOpener for JsonFusionParquetLeafProjectionOpener {
                 }
             }
 
-            builder = builder.with_row_groups(row_groups);
+            let mut access_plan =
+                ParquetAccessPlan::new_none(metadata.metadata().row_groups().len());
+            for row_group_idx in &row_groups {
+                access_plan.scan(*row_group_idx);
+            }
+
+            if !page_pruning_predicates.is_empty() {
+                apply_page_pruning(
+                    &mut access_plan,
+                    metadata.metadata().as_ref(),
+                    &page_pruning_predicates,
+                )?;
+            }
+
+            let row_group_indexes = access_plan.row_group_indexes();
+            if row_group_indexes.is_empty() {
+                return Ok(futures::stream::empty().boxed());
+            }
+
+            builder = builder.with_row_groups(row_group_indexes);
+
+            if let Some(row_selection) =
+                access_plan.into_overall_row_selection(metadata.metadata().row_groups())?
+            {
+                builder = builder.with_row_selection(row_selection);
+            }
 
             let physical_file_schema = Arc::clone(builder.schema());
             let (schema_mapping, adapted_projections) =
@@ -755,7 +882,9 @@ impl FileOpener for JsonFusionParquetLeafProjectionOpener {
             );
 
             builder = builder.with_projection(mask).with_batch_size(batch_size);
-            if let Some(limit) = limit {
+            if predicate.is_none()
+                && let Some(limit) = limit
+            {
                 builder = builder.with_limit(limit);
             }
 
@@ -763,6 +892,7 @@ impl FileOpener for JsonFusionParquetLeafProjectionOpener {
                 Some(predicate) => Some(reassign_expr_columns(predicate, read_schema.as_ref())?),
                 None => None,
             };
+            let limit_after_filter = predicate.is_some().then_some(limit).flatten();
 
             let stream = builder.build()?;
             let stream = stream
@@ -813,6 +943,10 @@ impl FileOpener for JsonFusionParquetLeafProjectionOpener {
                 Some(key) => ScanCacheStream::new(stream, key).boxed(),
                 None => stream,
             };
+            let stream: BoxStream<'static, Result<RecordBatch>> = match limit_after_filter {
+                Some(limit) => TakeRowsStream::new(stream, limit).boxed(),
+                None => stream,
+            };
 
             Ok(stream)
         }))
@@ -837,6 +971,667 @@ struct LeafColumnInfo {
     prune_idx: usize,
     parquet_leaf_idx: usize,
     data_type: DataType,
+}
+
+#[derive(Debug, Clone)]
+struct PagePruningPredicate {
+    pruning_predicate: PruningPredicate,
+    column_name: String,
+    parquet_leaf_idx: usize,
+    data_type: DataType,
+}
+
+fn build_page_pruning_predicates(
+    parquet_schema: &SchemaDescriptor,
+    logical_file_schema: &SchemaRef,
+    predicate: &Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+) -> Result<Vec<PagePruningPredicate>> {
+    let mut leaf_paths = HashSet::<String>::new();
+    collect_get_field_typed_leaf_paths(logical_file_schema.as_ref(), predicate, &mut leaf_paths);
+    if leaf_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let parquet_leaf_indices = parquet_leaf_path_to_index(parquet_schema);
+
+    let mut fields: Vec<Field> = Vec::new();
+    let mut columns: HashMap<String, LeafColumnInfo> = HashMap::new();
+
+    for leaf_path in leaf_paths {
+        let Some(parquet_leaf_idx) = parquet_leaf_indices.get(&leaf_path).copied() else {
+            continue;
+        };
+
+        let Some((root, path)) = split_root_and_path(&leaf_path) else {
+            continue;
+        };
+        let Some(leaf_type) = leaf_type_from_schema(logical_file_schema.as_ref(), root, path)
+        else {
+            continue;
+        };
+        let Some(pruning_type) = pruning_data_type(&leaf_type) else {
+            continue;
+        };
+
+        // Only apply page index pruning for numeric/boolean columns.
+        // PageIndex min/max values may be truncated for byte arrays and don't carry exactness flags.
+        if matches!(pruning_type, DataType::Utf8) {
+            continue;
+        }
+
+        let prune_idx = fields.len();
+        fields.push(Field::new(leaf_path.clone(), pruning_type.clone(), true));
+        columns.insert(
+            leaf_path.clone(),
+            LeafColumnInfo {
+                prune_idx,
+                parquet_leaf_idx,
+                data_type: pruning_type,
+            },
+        );
+    }
+
+    if fields.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let pruning_schema = Arc::new(Schema::new(fields));
+    let rewritten = rewrite_get_field_typed_to_leaf_columns(
+        logical_file_schema.as_ref(),
+        Arc::clone(predicate),
+        &columns,
+    )?;
+
+    let mut out = Vec::new();
+    for conjunct in split_conjunction(&rewritten) {
+        let pp = match PruningPredicate::try_new(Arc::clone(conjunct), Arc::clone(&pruning_schema))
+        {
+            Ok(pp) => pp,
+            Err(_) => continue,
+        };
+
+        if pp.always_true() {
+            continue;
+        }
+
+        let Some(column) = pp.required_columns().single_column() else {
+            continue;
+        };
+
+        let column_name = column.name().to_string();
+        let Some(info) = columns.get(&column_name) else {
+            continue;
+        };
+
+        out.push(PagePruningPredicate {
+            pruning_predicate: pp,
+            column_name,
+            parquet_leaf_idx: info.parquet_leaf_idx,
+            data_type: info.data_type.clone(),
+        });
+    }
+
+    Ok(out)
+}
+
+fn page_row_counts_for_locations(
+    row_group_rows: usize,
+    page_locations: &[PageLocation],
+) -> Option<Vec<usize>> {
+    let mut counts = Vec::with_capacity(page_locations.len());
+    for pair in page_locations.windows(2) {
+        let start = usize::try_from(pair[0].first_row_index).ok()?;
+        let end = usize::try_from(pair[1].first_row_index).ok()?;
+        let len = end.checked_sub(start)?;
+        counts.push(len);
+    }
+
+    let last_start = usize::try_from(page_locations.last()?.first_row_index).ok()?;
+    let last_len = row_group_rows.checked_sub(last_start)?;
+    counts.push(last_len);
+
+    Some(counts)
+}
+
+struct ParquetPagePruningStatistics<'a> {
+    column_name: &'a str,
+    data_type: &'a DataType,
+    column_index: &'a ColumnIndexMetaData,
+    page_row_counts: &'a [usize],
+}
+
+impl ParquetPagePruningStatistics<'_> {
+    fn build_stats_array(&self, is_min: bool) -> Option<ArrayRef> {
+        match self.data_type {
+            DataType::Boolean => match self.column_index {
+                ColumnIndexMetaData::BOOLEAN(index) => {
+                    let mut any_value = false;
+                    let values = if is_min {
+                        index
+                            .min_values_iter()
+                            .map(|v| {
+                                let v = v.copied();
+                                any_value |= v.is_some();
+                                v
+                            })
+                            .collect::<Vec<Option<bool>>>()
+                    } else {
+                        index
+                            .max_values_iter()
+                            .map(|v| {
+                                let v = v.copied();
+                                any_value |= v.is_some();
+                                v
+                            })
+                            .collect::<Vec<Option<bool>>>()
+                    };
+                    any_value.then_some(Arc::new(BooleanArray::from(values)) as ArrayRef)
+                }
+                _ => None,
+            },
+            DataType::Int8 => match self.column_index {
+                ColumnIndexMetaData::INT32(index) => {
+                    let mut any_value = false;
+                    let values = if is_min {
+                        index
+                            .min_values_iter()
+                            .map(|v| {
+                                let v = v.map(|v| *v as i8);
+                                any_value |= v.is_some();
+                                v
+                            })
+                            .collect::<Vec<Option<i8>>>()
+                    } else {
+                        index
+                            .max_values_iter()
+                            .map(|v| {
+                                let v = v.map(|v| *v as i8);
+                                any_value |= v.is_some();
+                                v
+                            })
+                            .collect::<Vec<Option<i8>>>()
+                    };
+                    any_value.then_some(Arc::new(Int8Array::from(values)) as ArrayRef)
+                }
+                _ => None,
+            },
+            DataType::Int16 => match self.column_index {
+                ColumnIndexMetaData::INT32(index) => {
+                    let mut any_value = false;
+                    let values = if is_min {
+                        index
+                            .min_values_iter()
+                            .map(|v| {
+                                let v = v.map(|v| *v as i16);
+                                any_value |= v.is_some();
+                                v
+                            })
+                            .collect::<Vec<Option<i16>>>()
+                    } else {
+                        index
+                            .max_values_iter()
+                            .map(|v| {
+                                let v = v.map(|v| *v as i16);
+                                any_value |= v.is_some();
+                                v
+                            })
+                            .collect::<Vec<Option<i16>>>()
+                    };
+                    any_value.then_some(Arc::new(Int16Array::from(values)) as ArrayRef)
+                }
+                _ => None,
+            },
+            DataType::Int32 => match self.column_index {
+                ColumnIndexMetaData::INT32(index) => {
+                    let mut any_value = false;
+                    let values = if is_min {
+                        index
+                            .min_values_iter()
+                            .map(|v| {
+                                let v = v.copied();
+                                any_value |= v.is_some();
+                                v
+                            })
+                            .collect::<Vec<Option<i32>>>()
+                    } else {
+                        index
+                            .max_values_iter()
+                            .map(|v| {
+                                let v = v.copied();
+                                any_value |= v.is_some();
+                                v
+                            })
+                            .collect::<Vec<Option<i32>>>()
+                    };
+                    any_value.then_some(Arc::new(Int32Array::from(values)) as ArrayRef)
+                }
+                _ => None,
+            },
+            DataType::Int64 => match self.column_index {
+                ColumnIndexMetaData::INT64(index) => {
+                    let mut any_value = false;
+                    let values = if is_min {
+                        index
+                            .min_values_iter()
+                            .map(|v| {
+                                let v = v.copied();
+                                any_value |= v.is_some();
+                                v
+                            })
+                            .collect::<Vec<Option<i64>>>()
+                    } else {
+                        index
+                            .max_values_iter()
+                            .map(|v| {
+                                let v = v.copied();
+                                any_value |= v.is_some();
+                                v
+                            })
+                            .collect::<Vec<Option<i64>>>()
+                    };
+                    any_value.then_some(Arc::new(Int64Array::from(values)) as ArrayRef)
+                }
+                _ => None,
+            },
+            DataType::Timestamp(unit, tz) => match self.column_index {
+                ColumnIndexMetaData::INT64(index) => {
+                    let mut any_value = false;
+                    let values = if is_min {
+                        index
+                            .min_values_iter()
+                            .map(|v| {
+                                let v = v.copied();
+                                any_value |= v.is_some();
+                                v
+                            })
+                            .collect::<Vec<Option<i64>>>()
+                    } else {
+                        index
+                            .max_values_iter()
+                            .map(|v| {
+                                let v = v.copied();
+                                any_value |= v.is_some();
+                                v
+                            })
+                            .collect::<Vec<Option<i64>>>()
+                    };
+
+                    if !any_value {
+                        return None;
+                    }
+
+                    let tz = tz.clone();
+                    let array: ArrayRef =
+                        match unit {
+                            TimeUnit::Second => {
+                                Arc::new(TimestampSecondArray::from(values).with_timezone_opt(tz))
+                                    as ArrayRef
+                            }
+                            TimeUnit::Millisecond => Arc::new(
+                                TimestampMillisecondArray::from(values).with_timezone_opt(tz),
+                            ) as ArrayRef,
+                            TimeUnit::Microsecond => Arc::new(
+                                TimestampMicrosecondArray::from(values).with_timezone_opt(tz),
+                            ) as ArrayRef,
+                            TimeUnit::Nanosecond => Arc::new(
+                                TimestampNanosecondArray::from(values).with_timezone_opt(tz),
+                            ) as ArrayRef,
+                        };
+
+                    Some(array)
+                }
+                _ => None,
+            },
+            DataType::UInt8 => match self.column_index {
+                ColumnIndexMetaData::INT32(index) => {
+                    let mut any_value = false;
+                    let values = if is_min {
+                        index
+                            .min_values_iter()
+                            .map(|v| {
+                                let v = v.map(|v| *v as u8);
+                                any_value |= v.is_some();
+                                v
+                            })
+                            .collect::<Vec<Option<u8>>>()
+                    } else {
+                        index
+                            .max_values_iter()
+                            .map(|v| {
+                                let v = v.map(|v| *v as u8);
+                                any_value |= v.is_some();
+                                v
+                            })
+                            .collect::<Vec<Option<u8>>>()
+                    };
+                    any_value.then_some(Arc::new(UInt8Array::from(values)) as ArrayRef)
+                }
+                _ => None,
+            },
+            DataType::UInt16 => match self.column_index {
+                ColumnIndexMetaData::INT32(index) => {
+                    let mut any_value = false;
+                    let values = if is_min {
+                        index
+                            .min_values_iter()
+                            .map(|v| {
+                                let v = v.map(|v| *v as u16);
+                                any_value |= v.is_some();
+                                v
+                            })
+                            .collect::<Vec<Option<u16>>>()
+                    } else {
+                        index
+                            .max_values_iter()
+                            .map(|v| {
+                                let v = v.map(|v| *v as u16);
+                                any_value |= v.is_some();
+                                v
+                            })
+                            .collect::<Vec<Option<u16>>>()
+                    };
+                    any_value.then_some(Arc::new(UInt16Array::from(values)) as ArrayRef)
+                }
+                _ => None,
+            },
+            DataType::UInt32 => match self.column_index {
+                ColumnIndexMetaData::INT32(index) => {
+                    let mut any_value = false;
+                    let values = if is_min {
+                        index
+                            .min_values_iter()
+                            .map(|v| {
+                                let v = v.map(|v| *v as u32);
+                                any_value |= v.is_some();
+                                v
+                            })
+                            .collect::<Vec<Option<u32>>>()
+                    } else {
+                        index
+                            .max_values_iter()
+                            .map(|v| {
+                                let v = v.map(|v| *v as u32);
+                                any_value |= v.is_some();
+                                v
+                            })
+                            .collect::<Vec<Option<u32>>>()
+                    };
+                    any_value.then_some(Arc::new(UInt32Array::from(values)) as ArrayRef)
+                }
+                _ => None,
+            },
+            DataType::UInt64 => match self.column_index {
+                ColumnIndexMetaData::INT64(index) => {
+                    let mut any_value = false;
+                    let values = if is_min {
+                        index
+                            .min_values_iter()
+                            .map(|v| {
+                                let v = v.map(|v| *v as u64);
+                                any_value |= v.is_some();
+                                v
+                            })
+                            .collect::<Vec<Option<u64>>>()
+                    } else {
+                        index
+                            .max_values_iter()
+                            .map(|v| {
+                                let v = v.map(|v| *v as u64);
+                                any_value |= v.is_some();
+                                v
+                            })
+                            .collect::<Vec<Option<u64>>>()
+                    };
+                    any_value.then_some(Arc::new(UInt64Array::from(values)) as ArrayRef)
+                }
+                _ => None,
+            },
+            DataType::Float32 => match self.column_index {
+                ColumnIndexMetaData::FLOAT(index) => {
+                    let mut any_value = false;
+                    let values = if is_min {
+                        index
+                            .min_values_iter()
+                            .map(|v| {
+                                let v = v.copied();
+                                any_value |= v.is_some();
+                                v
+                            })
+                            .collect::<Vec<Option<f32>>>()
+                    } else {
+                        index
+                            .max_values_iter()
+                            .map(|v| {
+                                let v = v.copied();
+                                any_value |= v.is_some();
+                                v
+                            })
+                            .collect::<Vec<Option<f32>>>()
+                    };
+                    any_value.then_some(Arc::new(Float32Array::from(values)) as ArrayRef)
+                }
+                _ => None,
+            },
+            DataType::Float64 => match self.column_index {
+                ColumnIndexMetaData::DOUBLE(index) => {
+                    let mut any_value = false;
+                    let values = if is_min {
+                        index
+                            .min_values_iter()
+                            .map(|v| {
+                                let v = v.copied();
+                                any_value |= v.is_some();
+                                v
+                            })
+                            .collect::<Vec<Option<f64>>>()
+                    } else {
+                        index
+                            .max_values_iter()
+                            .map(|v| {
+                                let v = v.copied();
+                                any_value |= v.is_some();
+                                v
+                            })
+                            .collect::<Vec<Option<f64>>>()
+                    };
+                    any_value.then_some(Arc::new(Float64Array::from(values)) as ArrayRef)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
+impl datafusion_common::pruning::PruningStatistics for ParquetPagePruningStatistics<'_> {
+    fn min_values(&self, column: &datafusion_common::Column) -> Option<ArrayRef> {
+        (column.name == self.column_name)
+            .then(|| self.build_stats_array(true))
+            .flatten()
+    }
+
+    fn max_values(&self, column: &datafusion_common::Column) -> Option<ArrayRef> {
+        (column.name == self.column_name)
+            .then(|| self.build_stats_array(false))
+            .flatten()
+    }
+
+    fn num_containers(&self) -> usize {
+        self.page_row_counts.len()
+    }
+
+    fn null_counts(&self, column: &datafusion_common::Column) -> Option<ArrayRef> {
+        if column.name != self.column_name {
+            return None;
+        }
+
+        let counts = self.column_index.null_counts()?;
+        let mut any_value = false;
+        let values = counts
+            .iter()
+            .map(|count| {
+                let count = u64::try_from(*count).ok();
+                any_value |= count.is_some();
+                count
+            })
+            .collect::<Vec<_>>();
+
+        any_value.then_some(Arc::new(UInt64Array::from(values)) as ArrayRef)
+    }
+
+    fn row_counts(&self, column: &datafusion_common::Column) -> Option<ArrayRef> {
+        if column.name != self.column_name {
+            return None;
+        }
+
+        let values = self
+            .page_row_counts
+            .iter()
+            .map(|count| Some(*count as u64))
+            .collect::<Vec<_>>();
+        Some(Arc::new(UInt64Array::from(values)) as ArrayRef)
+    }
+
+    fn contained(
+        &self,
+        _column: &datafusion_common::Column,
+        _values: &HashSet<ScalarValue>,
+    ) -> Option<BooleanArray> {
+        None
+    }
+}
+
+fn apply_page_pruning(
+    access_plan: &mut ParquetAccessPlan,
+    parquet_metadata: &parquet::file::metadata::ParquetMetaData,
+    predicates: &[PagePruningPredicate],
+) -> Result<()> {
+    if predicates.is_empty() {
+        return Ok(());
+    }
+
+    let Some(column_index) = parquet_metadata.column_index() else {
+        return Ok(());
+    };
+    let Some(offset_index) = parquet_metadata.offset_index() else {
+        return Ok(());
+    };
+
+    let row_group_indexes = access_plan.row_group_indexes();
+    for row_group_index in row_group_indexes {
+        let row_group_meta = parquet_metadata
+            .row_groups()
+            .get(row_group_index)
+            .ok_or_else(|| {
+                DataFusionError::Execution(format!(
+                    "Row group {row_group_index} missing from parquet metadata"
+                ))
+            })?;
+
+        let row_group_rows = usize::try_from(row_group_meta.num_rows()).map_err(|e| {
+            DataFusionError::Execution(format!(
+                "Row group {row_group_index} has invalid row count: {e}"
+            ))
+        })?;
+
+        let mut overall_selection: Option<RowSelection> = None;
+        for predicate in predicates {
+            let Some(group_column_indexes) = column_index.get(row_group_index) else {
+                continue;
+            };
+            let Some(group_offset_indexes) = offset_index.get(row_group_index) else {
+                continue;
+            };
+
+            let Some(column_index) = group_column_indexes.get(predicate.parquet_leaf_idx) else {
+                continue;
+            };
+            if matches!(column_index, ColumnIndexMetaData::NONE) {
+                continue;
+            }
+
+            let Some(offset_index) = group_offset_indexes.get(predicate.parquet_leaf_idx) else {
+                continue;
+            };
+            let page_locations = offset_index.page_locations();
+            if page_locations.is_empty() {
+                continue;
+            }
+
+            let Some(page_row_counts) =
+                page_row_counts_for_locations(row_group_rows, page_locations)
+            else {
+                continue;
+            };
+
+            let stats = ParquetPagePruningStatistics {
+                column_name: &predicate.column_name,
+                data_type: &predicate.data_type,
+                column_index,
+                page_row_counts: &page_row_counts,
+            };
+
+            let values = match predicate.pruning_predicate.prune(&stats) {
+                Ok(values) => values,
+                Err(_) => continue,
+            };
+
+            if values.len() != page_row_counts.len() {
+                continue;
+            }
+
+            let mut selectors = Vec::with_capacity(values.len());
+            let mut current_selected = values[0];
+            let mut current_rows = page_row_counts[0];
+
+            for (selected, rows) in values
+                .iter()
+                .copied()
+                .zip(page_row_counts.iter().copied())
+                .skip(1)
+            {
+                if selected == current_selected {
+                    current_rows = current_rows.saturating_add(rows);
+                } else {
+                    selectors.push(if current_selected {
+                        RowSelector::select(current_rows)
+                    } else {
+                        RowSelector::skip(current_rows)
+                    });
+                    current_selected = selected;
+                    current_rows = rows;
+                }
+            }
+
+            selectors.push(if current_selected {
+                RowSelector::select(current_rows)
+            } else {
+                RowSelector::skip(current_rows)
+            });
+
+            let selection = RowSelection::from(selectors);
+            overall_selection = match overall_selection {
+                None => Some(selection),
+                Some(existing) => Some(existing.intersection(&selection)),
+            };
+
+            if let Some(selection) = overall_selection.as_ref()
+                && !selection.selects_any()
+            {
+                break;
+            }
+        }
+
+        if let Some(selection) = overall_selection {
+            if selection.row_count() > 0 {
+                access_plan.scan_selection(row_group_index, selection);
+            } else {
+                access_plan.skip(row_group_index);
+            }
+        }
+    }
+
+    Ok(())
 }
 
 struct ParquetRowGroupPruningStatistics {
@@ -902,6 +1697,549 @@ impl ParquetRowGroupPruningStatistics {
 
         Some(Arc::new(StringArray::from(values)) as ArrayRef)
     }
+
+    fn build_boolean_stats(&self, name: &str, is_min: bool) -> Option<ArrayRef> {
+        let info = self.columns.get(name)?;
+        if info.data_type != DataType::Boolean {
+            return None;
+        }
+
+        let mut values: Vec<Option<bool>> = Vec::with_capacity(self.row_groups.len());
+        let mut any_value = false;
+
+        for row_group_idx in &self.row_groups {
+            let row_group = self.metadata.row_group(*row_group_idx);
+            let column = row_group.column(info.parquet_leaf_idx);
+            let Some(stats) = column.statistics() else {
+                values.push(None);
+                continue;
+            };
+
+            if is_min && !stats.min_is_exact() {
+                values.push(None);
+                continue;
+            }
+            if !is_min && !stats.max_is_exact() {
+                values.push(None);
+                continue;
+            }
+
+            let bytes = if is_min {
+                stats.min_bytes_opt()
+            } else {
+                stats.max_bytes_opt()
+            };
+            let Some(bytes) = bytes else {
+                values.push(None);
+                continue;
+            };
+            let value = bytes.first().copied().map(|byte| byte != 0);
+            any_value |= value.is_some();
+            values.push(value);
+        }
+
+        any_value.then_some(Arc::new(BooleanArray::from(values)) as ArrayRef)
+    }
+
+    fn build_int8_stats(&self, name: &str, is_min: bool) -> Option<ArrayRef> {
+        let info = self.columns.get(name)?;
+        if info.data_type != DataType::Int8 {
+            return None;
+        }
+
+        let mut values: Vec<Option<i8>> = Vec::with_capacity(self.row_groups.len());
+        let mut any_value = false;
+
+        for row_group_idx in &self.row_groups {
+            let row_group = self.metadata.row_group(*row_group_idx);
+            let column = row_group.column(info.parquet_leaf_idx);
+            let Some(stats) = column.statistics() else {
+                values.push(None);
+                continue;
+            };
+
+            if is_min && !stats.min_is_exact() {
+                values.push(None);
+                continue;
+            }
+            if !is_min && !stats.max_is_exact() {
+                values.push(None);
+                continue;
+            }
+
+            let bytes = if is_min {
+                stats.min_bytes_opt()
+            } else {
+                stats.max_bytes_opt()
+            };
+            let value = bytes
+                .and_then(|bytes| bytes.first().copied())
+                .map(|byte| i8::from_le_bytes([byte]));
+            any_value |= value.is_some();
+            values.push(value);
+        }
+
+        any_value.then_some(Arc::new(Int8Array::from(values)) as ArrayRef)
+    }
+
+    fn build_int16_stats(&self, name: &str, is_min: bool) -> Option<ArrayRef> {
+        let info = self.columns.get(name)?;
+        if info.data_type != DataType::Int16 {
+            return None;
+        }
+
+        let mut values: Vec<Option<i16>> = Vec::with_capacity(self.row_groups.len());
+        let mut any_value = false;
+
+        for row_group_idx in &self.row_groups {
+            let row_group = self.metadata.row_group(*row_group_idx);
+            let column = row_group.column(info.parquet_leaf_idx);
+            let Some(stats) = column.statistics() else {
+                values.push(None);
+                continue;
+            };
+
+            if is_min && !stats.min_is_exact() {
+                values.push(None);
+                continue;
+            }
+            if !is_min && !stats.max_is_exact() {
+                values.push(None);
+                continue;
+            }
+
+            let bytes = if is_min {
+                stats.min_bytes_opt()
+            } else {
+                stats.max_bytes_opt()
+            };
+            let value = bytes.and_then(|bytes| {
+                let bytes: [u8; 2] = bytes.try_into().ok()?;
+                Some(i16::from_le_bytes(bytes))
+            });
+            any_value |= value.is_some();
+            values.push(value);
+        }
+
+        any_value.then_some(Arc::new(Int16Array::from(values)) as ArrayRef)
+    }
+
+    fn build_int32_stats(&self, name: &str, is_min: bool) -> Option<ArrayRef> {
+        let info = self.columns.get(name)?;
+        if info.data_type != DataType::Int32 {
+            return None;
+        }
+
+        let mut values: Vec<Option<i32>> = Vec::with_capacity(self.row_groups.len());
+        let mut any_value = false;
+
+        for row_group_idx in &self.row_groups {
+            let row_group = self.metadata.row_group(*row_group_idx);
+            let column = row_group.column(info.parquet_leaf_idx);
+            let Some(stats) = column.statistics() else {
+                values.push(None);
+                continue;
+            };
+
+            if is_min && !stats.min_is_exact() {
+                values.push(None);
+                continue;
+            }
+            if !is_min && !stats.max_is_exact() {
+                values.push(None);
+                continue;
+            }
+
+            let bytes = if is_min {
+                stats.min_bytes_opt()
+            } else {
+                stats.max_bytes_opt()
+            };
+            let value = bytes.and_then(|bytes| {
+                let bytes: [u8; 4] = bytes.try_into().ok()?;
+                Some(i32::from_le_bytes(bytes))
+            });
+            any_value |= value.is_some();
+            values.push(value);
+        }
+
+        any_value.then_some(Arc::new(Int32Array::from(values)) as ArrayRef)
+    }
+
+    fn build_int64_stats(&self, name: &str, is_min: bool) -> Option<ArrayRef> {
+        let info = self.columns.get(name)?;
+        if info.data_type != DataType::Int64 {
+            return None;
+        }
+
+        let mut values: Vec<Option<i64>> = Vec::with_capacity(self.row_groups.len());
+        let mut any_value = false;
+
+        for row_group_idx in &self.row_groups {
+            let row_group = self.metadata.row_group(*row_group_idx);
+            let column = row_group.column(info.parquet_leaf_idx);
+            let Some(stats) = column.statistics() else {
+                values.push(None);
+                continue;
+            };
+
+            if is_min && !stats.min_is_exact() {
+                values.push(None);
+                continue;
+            }
+            if !is_min && !stats.max_is_exact() {
+                values.push(None);
+                continue;
+            }
+
+            let bytes = if is_min {
+                stats.min_bytes_opt()
+            } else {
+                stats.max_bytes_opt()
+            };
+            let value = bytes.and_then(|bytes| {
+                let bytes: [u8; 8] = bytes.try_into().ok()?;
+                Some(i64::from_le_bytes(bytes))
+            });
+            any_value |= value.is_some();
+            values.push(value);
+        }
+
+        any_value.then_some(Arc::new(Int64Array::from(values)) as ArrayRef)
+    }
+
+    fn build_timestamp_stats(&self, name: &str, is_min: bool) -> Option<ArrayRef> {
+        let info = self.columns.get(name)?;
+        let DataType::Timestamp(unit, tz) = &info.data_type else {
+            return None;
+        };
+
+        let mut values: Vec<Option<i64>> = Vec::with_capacity(self.row_groups.len());
+        let mut any_value = false;
+
+        for row_group_idx in &self.row_groups {
+            let row_group = self.metadata.row_group(*row_group_idx);
+            let column = row_group.column(info.parquet_leaf_idx);
+            let Some(stats) = column.statistics() else {
+                values.push(None);
+                continue;
+            };
+
+            if is_min && !stats.min_is_exact() {
+                values.push(None);
+                continue;
+            }
+            if !is_min && !stats.max_is_exact() {
+                values.push(None);
+                continue;
+            }
+
+            let bytes = if is_min {
+                stats.min_bytes_opt()
+            } else {
+                stats.max_bytes_opt()
+            };
+            let value = bytes.and_then(|bytes| {
+                let bytes: [u8; 8] = bytes.try_into().ok()?;
+                Some(i64::from_le_bytes(bytes))
+            });
+            any_value |= value.is_some();
+            values.push(value);
+        }
+
+        if !any_value {
+            return None;
+        }
+
+        let tz = tz.clone();
+        let array: ArrayRef = match unit {
+            TimeUnit::Second => {
+                Arc::new(TimestampSecondArray::from(values).with_timezone_opt(tz)) as ArrayRef
+            }
+            TimeUnit::Millisecond => {
+                Arc::new(TimestampMillisecondArray::from(values).with_timezone_opt(tz)) as ArrayRef
+            }
+            TimeUnit::Microsecond => {
+                Arc::new(TimestampMicrosecondArray::from(values).with_timezone_opt(tz)) as ArrayRef
+            }
+            TimeUnit::Nanosecond => {
+                Arc::new(TimestampNanosecondArray::from(values).with_timezone_opt(tz)) as ArrayRef
+            }
+        };
+
+        Some(array)
+    }
+
+    fn build_uint8_stats(&self, name: &str, is_min: bool) -> Option<ArrayRef> {
+        let info = self.columns.get(name)?;
+        if info.data_type != DataType::UInt8 {
+            return None;
+        }
+
+        let mut values: Vec<Option<u8>> = Vec::with_capacity(self.row_groups.len());
+        let mut any_value = false;
+
+        for row_group_idx in &self.row_groups {
+            let row_group = self.metadata.row_group(*row_group_idx);
+            let column = row_group.column(info.parquet_leaf_idx);
+            let Some(stats) = column.statistics() else {
+                values.push(None);
+                continue;
+            };
+
+            if is_min && !stats.min_is_exact() {
+                values.push(None);
+                continue;
+            }
+            if !is_min && !stats.max_is_exact() {
+                values.push(None);
+                continue;
+            }
+
+            let bytes = if is_min {
+                stats.min_bytes_opt()
+            } else {
+                stats.max_bytes_opt()
+            };
+            let value = bytes
+                .and_then(|bytes| bytes.first().copied())
+                .map(|byte| u8::from_le_bytes([byte]));
+            any_value |= value.is_some();
+            values.push(value);
+        }
+
+        any_value.then_some(Arc::new(UInt8Array::from(values)) as ArrayRef)
+    }
+
+    fn build_uint16_stats(&self, name: &str, is_min: bool) -> Option<ArrayRef> {
+        let info = self.columns.get(name)?;
+        if info.data_type != DataType::UInt16 {
+            return None;
+        }
+
+        let mut values: Vec<Option<u16>> = Vec::with_capacity(self.row_groups.len());
+        let mut any_value = false;
+
+        for row_group_idx in &self.row_groups {
+            let row_group = self.metadata.row_group(*row_group_idx);
+            let column = row_group.column(info.parquet_leaf_idx);
+            let Some(stats) = column.statistics() else {
+                values.push(None);
+                continue;
+            };
+
+            if is_min && !stats.min_is_exact() {
+                values.push(None);
+                continue;
+            }
+            if !is_min && !stats.max_is_exact() {
+                values.push(None);
+                continue;
+            }
+
+            let bytes = if is_min {
+                stats.min_bytes_opt()
+            } else {
+                stats.max_bytes_opt()
+            };
+            let value = bytes.and_then(|bytes| {
+                let bytes: [u8; 2] = bytes.try_into().ok()?;
+                Some(u16::from_le_bytes(bytes))
+            });
+            any_value |= value.is_some();
+            values.push(value);
+        }
+
+        any_value.then_some(Arc::new(UInt16Array::from(values)) as ArrayRef)
+    }
+
+    fn build_uint32_stats(&self, name: &str, is_min: bool) -> Option<ArrayRef> {
+        let info = self.columns.get(name)?;
+        if info.data_type != DataType::UInt32 {
+            return None;
+        }
+
+        let mut values: Vec<Option<u32>> = Vec::with_capacity(self.row_groups.len());
+        let mut any_value = false;
+
+        for row_group_idx in &self.row_groups {
+            let row_group = self.metadata.row_group(*row_group_idx);
+            let column = row_group.column(info.parquet_leaf_idx);
+            let Some(stats) = column.statistics() else {
+                values.push(None);
+                continue;
+            };
+
+            if is_min && !stats.min_is_exact() {
+                values.push(None);
+                continue;
+            }
+            if !is_min && !stats.max_is_exact() {
+                values.push(None);
+                continue;
+            }
+
+            let bytes = if is_min {
+                stats.min_bytes_opt()
+            } else {
+                stats.max_bytes_opt()
+            };
+            let value = bytes.and_then(|bytes| {
+                let bytes: [u8; 4] = bytes.try_into().ok()?;
+                Some(u32::from_le_bytes(bytes))
+            });
+            any_value |= value.is_some();
+            values.push(value);
+        }
+
+        any_value.then_some(Arc::new(UInt32Array::from(values)) as ArrayRef)
+    }
+
+    fn build_uint64_stats(&self, name: &str, is_min: bool) -> Option<ArrayRef> {
+        let info = self.columns.get(name)?;
+        if info.data_type != DataType::UInt64 {
+            return None;
+        }
+
+        let mut values: Vec<Option<u64>> = Vec::with_capacity(self.row_groups.len());
+        let mut any_value = false;
+
+        for row_group_idx in &self.row_groups {
+            let row_group = self.metadata.row_group(*row_group_idx);
+            let column = row_group.column(info.parquet_leaf_idx);
+            let Some(stats) = column.statistics() else {
+                values.push(None);
+                continue;
+            };
+
+            if is_min && !stats.min_is_exact() {
+                values.push(None);
+                continue;
+            }
+            if !is_min && !stats.max_is_exact() {
+                values.push(None);
+                continue;
+            }
+
+            let bytes = if is_min {
+                stats.min_bytes_opt()
+            } else {
+                stats.max_bytes_opt()
+            };
+            let value = bytes.and_then(|bytes| {
+                let bytes: [u8; 8] = bytes.try_into().ok()?;
+                Some(u64::from_le_bytes(bytes))
+            });
+            any_value |= value.is_some();
+            values.push(value);
+        }
+
+        any_value.then_some(Arc::new(UInt64Array::from(values)) as ArrayRef)
+    }
+
+    fn build_float32_stats(&self, name: &str, is_min: bool) -> Option<ArrayRef> {
+        let info = self.columns.get(name)?;
+        if info.data_type != DataType::Float32 {
+            return None;
+        }
+
+        let mut values: Vec<Option<f32>> = Vec::with_capacity(self.row_groups.len());
+        let mut any_value = false;
+
+        for row_group_idx in &self.row_groups {
+            let row_group = self.metadata.row_group(*row_group_idx);
+            let column = row_group.column(info.parquet_leaf_idx);
+            let Some(stats) = column.statistics() else {
+                values.push(None);
+                continue;
+            };
+
+            if is_min && !stats.min_is_exact() {
+                values.push(None);
+                continue;
+            }
+            if !is_min && !stats.max_is_exact() {
+                values.push(None);
+                continue;
+            }
+
+            let bytes = if is_min {
+                stats.min_bytes_opt()
+            } else {
+                stats.max_bytes_opt()
+            };
+            let value = bytes.and_then(|bytes| {
+                let bytes: [u8; 4] = bytes.try_into().ok()?;
+                Some(f32::from_le_bytes(bytes))
+            });
+            any_value |= value.is_some();
+            values.push(value);
+        }
+
+        any_value.then_some(Arc::new(Float32Array::from(values)) as ArrayRef)
+    }
+
+    fn build_float64_stats(&self, name: &str, is_min: bool) -> Option<ArrayRef> {
+        let info = self.columns.get(name)?;
+        if info.data_type != DataType::Float64 {
+            return None;
+        }
+
+        let mut values: Vec<Option<f64>> = Vec::with_capacity(self.row_groups.len());
+        let mut any_value = false;
+
+        for row_group_idx in &self.row_groups {
+            let row_group = self.metadata.row_group(*row_group_idx);
+            let column = row_group.column(info.parquet_leaf_idx);
+            let Some(stats) = column.statistics() else {
+                values.push(None);
+                continue;
+            };
+
+            if is_min && !stats.min_is_exact() {
+                values.push(None);
+                continue;
+            }
+            if !is_min && !stats.max_is_exact() {
+                values.push(None);
+                continue;
+            }
+
+            let bytes = if is_min {
+                stats.min_bytes_opt()
+            } else {
+                stats.max_bytes_opt()
+            };
+            let value = bytes.and_then(|bytes| {
+                let bytes: [u8; 8] = bytes.try_into().ok()?;
+                Some(f64::from_le_bytes(bytes))
+            });
+            any_value |= value.is_some();
+            values.push(value);
+        }
+
+        any_value.then_some(Arc::new(Float64Array::from(values)) as ArrayRef)
+    }
+
+    fn build_stats_array(&self, name: &str, is_min: bool) -> Option<ArrayRef> {
+        let info = self.columns.get(name)?;
+        match info.data_type {
+            DataType::Utf8 => self.build_string_stats(name, is_min),
+            DataType::Boolean => self.build_boolean_stats(name, is_min),
+            DataType::Int8 => self.build_int8_stats(name, is_min),
+            DataType::Int16 => self.build_int16_stats(name, is_min),
+            DataType::Int32 => self.build_int32_stats(name, is_min),
+            DataType::Int64 => self.build_int64_stats(name, is_min),
+            DataType::UInt8 => self.build_uint8_stats(name, is_min),
+            DataType::UInt16 => self.build_uint16_stats(name, is_min),
+            DataType::UInt32 => self.build_uint32_stats(name, is_min),
+            DataType::UInt64 => self.build_uint64_stats(name, is_min),
+            DataType::Float32 => self.build_float32_stats(name, is_min),
+            DataType::Float64 => self.build_float64_stats(name, is_min),
+            DataType::Timestamp(_, _) => self.build_timestamp_stats(name, is_min),
+            _ => None,
+        }
+    }
 }
 
 impl datafusion_common::pruning::PruningStatistics for ParquetRowGroupPruningStatistics {
@@ -915,7 +2253,7 @@ impl datafusion_common::pruning::PruningStatistics for ParquetRowGroupPruningSta
             return Some(cached);
         }
 
-        let array = self.build_string_stats(name, true)?;
+        let array = self.build_stats_array(name, true)?;
         self.min_cache
             .borrow_mut()
             .insert(name.to_string(), Arc::clone(&array));
@@ -932,7 +2270,7 @@ impl datafusion_common::pruning::PruningStatistics for ParquetRowGroupPruningSta
             return Some(cached);
         }
 
-        let array = self.build_string_stats(name, false)?;
+        let array = self.build_stats_array(name, false)?;
         self.max_cache
             .borrow_mut()
             .insert(name.to_string(), Arc::clone(&array));
@@ -1327,6 +2665,7 @@ fn pruning_data_type(data_type: &DataType) -> Option<DataType> {
         DataType::UInt64 => Some(DataType::UInt64),
         DataType::Float32 => Some(DataType::Float32),
         DataType::Float64 => Some(DataType::Float64),
+        DataType::Timestamp(unit, tz) => Some(DataType::Timestamp(*unit, tz.clone())),
         _ => None,
     }
 }

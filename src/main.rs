@@ -88,6 +88,15 @@ struct Cli {
         action = clap::ArgAction::Set
     )]
     group_count_distinct_pushdown: bool,
+
+    /// Target number of partitions for query execution.
+    ///
+    /// Smaller values can improve cold-run latency on single-file tables by reducing shuffle
+    /// overhead; larger values can improve throughput for wide scans.
+    ///
+    /// Default is `8`.
+    #[arg(long, default_value_t = 8, value_name = "N")]
+    target_partitions: usize,
 }
 
 #[tokio::main]
@@ -101,6 +110,7 @@ async fn main() -> Result<(), std::io::Error> {
         scan_cache,
         scan_cache_max_bytes,
         group_count_distinct_pushdown,
+        target_partitions,
     } = Cli::parse();
     parquet_leaf_projection::set_scan_cache_config(scan_cache, scan_cache_max_bytes);
 
@@ -119,6 +129,7 @@ async fn main() -> Result<(), std::io::Error> {
         .options_mut()
         .execution
         .skip_physical_aggregate_schema_check = true;
+    config.options_mut().execution.target_partitions = target_partitions;
 
     // configure a memory limit of 1GB with 20%  slop
     let runtime_env = RuntimeEnvBuilder::new()
